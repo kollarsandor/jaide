@@ -1,5 +1,6 @@
 const std = @import("std");
 const deps = @import("deps");
+const core = deps.core_tensor;
 const RSF = deps.rsf.RSF;
 const Tensor = deps.core_tensor.Tensor;
 
@@ -18,6 +19,10 @@ pub fn main() !void {
         }
     }
     const allocator = gpa.allocator();
+
+    const eff = core.effectiveCpuCount();
+    const src = core.cgroupSource();
+    std.debug.print("[env] effective_cpu={d} cgroup_source={s}\n", .{ eff, src });
 
     std.debug.print("\n================================================================================\n", .{});
     std.debug.print("BENCHMARK: RSF Forward/Backward Pass\n", .{});
@@ -109,7 +114,6 @@ pub fn main() !void {
     std.debug.print("backward/forward time ratio: {d:.2}x\n", .{ratio});
     std.debug.print("--------------------------------------------------------------------------------\n", .{});
 
-    // --- Correctness check ---
     const invertible = try model.verifyInvertible(&x, 1e-4, 1e-4);
     if (invertible) {
         std.debug.print("RESULT: PASS\n", .{});

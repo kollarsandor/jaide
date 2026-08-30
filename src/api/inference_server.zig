@@ -4,6 +4,7 @@ const mem = std.mem;
 const fs = std.fs;
 const Thread = std.Thread;
 const Allocator = mem.Allocator;
+const RSF = @import("../processor/rsf.zig").RSF;
 const RSFLayer = @import("../processor/rsf.zig").RSFLayer;
 const Ranker = @import("../ranker/ranker.zig").Ranker;
 const MGT = @import("../tokenizer/mgt.zig").MGT;
@@ -27,6 +28,324 @@ const SelfSimilarRelationalGraph = core_relational.SelfSimilarRelationalGraph;
 const QuantumState = core_relational.QuantumState;
 const FractalLPU = @import("../hw/accel/fractal_lpu.zig").FractalLPU;
 const RelationalGraphProcessingUnit = core_relational.RelationalGraphProcessingUnit;
+const VPU = core_relational.VPU;
+const FNDSManager = core_relational.FNDSManager;
+const PatternLocation = core_relational.PatternLocation;
+const FormalVerificationEngine = core_relational.FormalVerificationEngine;
+const SecurityProofEngine = core_relational.SecurityProofEngine;
+const QuantumTaskAdapter = core_relational.QuantumTaskAdapter;
+const QuantumSubgraph = core_relational.QuantumSubgraph;
+const checkpoint_schema = @import("../distributed/checkpoint_envelope.zig");
+
+const RESERVED_TOKEN_COUNT: usize = 4;
+const DISTRIBUTED_CHECKPOINT_MAGIC = checkpoint_schema.MAGIC;
+const DISTRIBUTED_CHECKPOINT_VERSION = checkpoint_schema.VERSION;
+const MAX_DISTRIBUTED_CHECKPOINT_FILE_SIZE: u64 = 1 << 40;
+const MAX_DISTRIBUTED_MODEL_DIM: u64 = 1 << 20;
+const MAX_DISTRIBUTED_LAYER_COUNT: u64 = 1 << 20;
+const MAX_DISTRIBUTED_VOCAB_SIZE: u64 = 1 << 24;
+const MAX_DISTRIBUTED_GRAPH_NODES: u32 = 1 << 20;
+const MAX_DISTRIBUTED_GRAPH_EDGES: u32 = 1 << 24;
+const MAX_DISTRIBUTED_ID_LENGTH: u32 = 1 << 20;
+const MAX_DISTRIBUTED_NODE_DATA_LENGTH: u32 = 1 << 24;
+
+fn checkpointOpenReadFile(path: []const u8) !fs.File {
+    if (fs.path.isAbsolute(path)) return fs.openFileAbsolute(path, .{ .mode = .read_only });
+    return fs.cwd().openFile(path, .{ .mode = .read_only });
+}
+
+fn CheckpointReader(comptime ReaderType: type) type {
+    return struct {
+        inner: ReaderType,
+        crc: std.hash.Crc32 = std.hash.Crc32.init(),
+
+        const Self = @This();
+
+        pub fn readByte(self: *Self) !u8 {
+            const byte = try self.inner.readByte();
+            self.crc.update(&.{byte});
+            return byte;
+        }
+
+        pub fn readInt(self: *Self, comptime T: type, endian: std.builtin.Endian) !T {
+            var bytes: [@sizeOf(T)]u8 = undefined;
+            try self.inner.readNoEof(&bytes);
+            self.crc.update(&bytes);
+            return mem.readInt(T, &bytes, endian);
+        }
+
+        fn readNoEof(self: *Self, buffer: []u8) !void {
+            try self.inner.readNoEof(buffer);
+            self.crc.update(buffer);
+        }
+
+        fn skip(self: *Self, length: usize) !void {
+            var buffer: [4096]u8 = undefined;
+            var remaining = length;
+            while (remaining > 0) {
+                const chunk = @min(remaining, buffer.len);
+                try self.readNoEof(buffer[0..chunk]);
+                remaining -= chunk;
+            }
+        }
+    };
+}
+
+fn checkpointReadF32(reader: anytype) !f32 {
+    const bits = try reader.readInt(u32, .little);
+    const value: f32 = @bitCast(bits);
+    if (!std.math.isFinite(value)) return error.InvalidCheckpointValue;
+    return value;
+}
+
+fn checkpointForwardShadow(value: f32) f32 {
+    const clamped = std.math.clamp(value, @as(f32, -65504.0), @as(f32, 65504.0));
+    const shadow: f16 = @floatCast(clamped);
+    return @floatCast(shadow);
+}
+
+fn checkpointReadF64(reader: anytype) !f64 {
+    const bits = try reader.readInt(u64, .little);
+    const value: f64 = @bitCast(bits);
+    if (!std.math.isFinite(value)) return error.InvalidCheckpointValue;
+    return value;
+}
+
+fn checkpointReadExpectedF32Array(reader: anytype, destination: []f32, nonnegative: bool) !void {
+    const length = try reader.readInt(u64, .little);
+    if (length != destination.len) return error.InvalidCheckpointWeights;
+    var bytes: [16 * 1024]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < destination.len) {
+        const count = @min(bytes.len / @sizeOf(f32), destination.len - offset);
+        try reader.readNoEof(bytes[0 .. count * @sizeOf(f32)]);
+        var index: usize = 0;
+        while (index < count) : (index += 1) {
+            const value: f32 = @bitCast(mem.readInt(u32, bytes[index * 4 ..][0..4], .little));
+            if (!std.math.isFinite(value) or (nonnegative and value < 0.0)) return error.InvalidCheckpointValue;
+            destination[offset + index] = value;
+        }
+        offset += count;
+    }
+}
+
+fn checkpointValidateExpectedF32Array(reader: anytype, expected_length: usize, nonnegative: bool) !void {
+    const length = try reader.readInt(u64, .little);
+    if (length != expected_length) return error.InvalidCheckpointWeights;
+    var bytes: [16 * 1024]u8 = undefined;
+    var offset: usize = 0;
+    while (offset < expected_length) {
+        const count = @min(bytes.len / @sizeOf(f32), expected_length - offset);
+        try reader.readNoEof(bytes[0 .. count * @sizeOf(f32)]);
+        var index: usize = 0;
+        while (index < count) : (index += 1) {
+            const value: f32 = @bitCast(mem.readInt(u32, bytes[index * 4 ..][0..4], .little));
+            if (!std.math.isFinite(value) or (nonnegative and value < 0.0)) return error.InvalidCheckpointValue;
+        }
+        offset += count;
+    }
+}
+
+fn checkpointReadBoundedLength(reader: anytype, maximum: u32) !usize {
+    const length = try reader.readInt(u32, .little);
+    if (length > maximum) return error.InvalidCheckpointStructure;
+    return @intCast(length);
+}
+
+fn checkpointSkipGraph(reader: anytype) !void {
+    const node_count = try reader.readInt(u32, .little);
+    if (node_count > MAX_DISTRIBUTED_GRAPH_NODES) return error.InvalidCheckpointStructure;
+
+    var node_index: u32 = 0;
+    while (node_index < node_count) : (node_index += 1) {
+        const id_length = try checkpointReadBoundedLength(reader, MAX_DISTRIBUTED_ID_LENGTH);
+        try reader.skip(id_length);
+        const data_length = try checkpointReadBoundedLength(reader, MAX_DISTRIBUTED_NODE_DATA_LENGTH);
+        try reader.skip(data_length);
+        _ = try checkpointReadF64(reader);
+        _ = try checkpointReadF64(reader);
+        _ = try checkpointReadF64(reader);
+        _ = try checkpointReadF64(reader);
+        _ = try checkpointReadF64(reader);
+    }
+
+    const edge_group_count = try reader.readInt(u32, .little);
+    if (edge_group_count > MAX_DISTRIBUTED_GRAPH_EDGES) return error.InvalidCheckpointStructure;
+
+    var total_edges: u64 = 0;
+    var group_index: u32 = 0;
+    while (group_index < edge_group_count) : (group_index += 1) {
+        const source_length = try checkpointReadBoundedLength(reader, MAX_DISTRIBUTED_ID_LENGTH);
+        try reader.skip(source_length);
+        const target_length = try checkpointReadBoundedLength(reader, MAX_DISTRIBUTED_ID_LENGTH);
+        try reader.skip(target_length);
+        const edge_count = try reader.readInt(u32, .little);
+        total_edges = std.math.add(u64, total_edges, edge_count) catch return error.InvalidCheckpointStructure;
+        if (total_edges > MAX_DISTRIBUTED_GRAPH_EDGES) return error.InvalidCheckpointStructure;
+
+        var edge_index: u32 = 0;
+        while (edge_index < edge_count) : (edge_index += 1) {
+            _ = try checkpointReadF64(reader);
+            const quality = try reader.readByte();
+            if (quality > 4) return error.InvalidCheckpointStructure;
+            _ = try checkpointReadF64(reader);
+            _ = try checkpointReadF64(reader);
+            _ = try checkpointReadF64(reader);
+        }
+    }
+}
+
+fn checkpointWriteTokenizerFile(allocator: Allocator, data: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(allocator, ".jaide-inference-tokenizer-{d}.vocab", .{std.time.nanoTimestamp()});
+    errdefer allocator.free(path);
+    const file = try fs.cwd().createFile(path, .{ .truncate = true });
+    errdefer fs.cwd().deleteFile(path) catch {};
+    defer file.close();
+    try file.writeAll(data);
+    try file.sync();
+    return path;
+}
+
+fn loadDistributedCheckpoint(allocator: Allocator, path: []const u8) !ModelFormat {
+    const file = try checkpointOpenReadFile(path);
+    defer file.close();
+
+    const stat = try file.stat();
+    if (stat.size < 8 + @sizeOf(u32) * 4) return error.InvalidCheckpointStructure;
+    if (stat.size > MAX_DISTRIBUTED_CHECKPOINT_FILE_SIZE) return error.CheckpointTooLarge;
+
+    var buffered_reader = std.io.bufferedReader(file.reader());
+    const base_reader = buffered_reader.reader();
+    var reader = CheckpointReader(@TypeOf(base_reader)){ .inner = base_reader };
+
+    var magic: [8]u8 = undefined;
+    try reader.readNoEof(&magic);
+    if (!mem.eql(u8, magic[0..], DISTRIBUTED_CHECKPOINT_MAGIC[0..])) return error.InvalidCheckpointMagic;
+    if (try reader.readInt(u32, .little) != DISTRIBUTED_CHECKPOINT_VERSION) return error.UnsupportedCheckpointVersion;
+    if (try reader.readInt(u32, .little) != checkpoint_schema.ENDIAN_MARKER) return error.InvalidCheckpointStructure;
+
+    const metadata = checkpoint_schema.readMetadata(&reader) catch |err| switch (err) {
+        error.InvalidFloat, error.InvalidBoolean => return error.InvalidCheckpointStructure,
+        else => return err,
+    };
+    const model_dim_u64 = metadata.model_dim;
+    const layer_count_u64 = metadata.layer_count;
+    const vocab_size_u64 = metadata.vocab_size;
+    const clip_min = metadata.clip_min;
+    const clip_max = metadata.clip_max;
+
+    if (model_dim_u64 == 0 or model_dim_u64 > MAX_DISTRIBUTED_MODEL_DIM or model_dim_u64 % 2 != 0) return error.InvalidCheckpointModel;
+    if (layer_count_u64 == 0 or layer_count_u64 > MAX_DISTRIBUTED_LAYER_COUNT) return error.InvalidCheckpointModel;
+    if (vocab_size_u64 == 0 or vocab_size_u64 > MAX_DISTRIBUTED_VOCAB_SIZE) return error.InvalidCheckpointVocabulary;
+    if (!(clip_min < clip_max)) return error.InvalidCheckpointClipRange;
+
+    const model_dim: usize = @intCast(model_dim_u64);
+    const layer_count: usize = @intCast(layer_count_u64);
+    const vocab_size: usize = @intCast(vocab_size_u64);
+    const rsf_dim = model_dim / 2;
+    const columns: usize = 2;
+    const matrix_length = std.math.mul(usize, rsf_dim, columns) catch return error.InvalidCheckpointModel;
+    const stack_length = std.math.mul(usize, matrix_length, layer_count) catch return error.InvalidCheckpointModel;
+    const stack_state_bytes = std.math.mul(usize, stack_length, @sizeOf(f32) * 6) catch return error.InvalidCheckpointModel;
+    if (stack_state_bytes > stat.size) return error.InvalidCheckpointStructure;
+
+    const master_s = try allocator.alloc(f32, stack_length);
+    defer allocator.free(master_s);
+    const master_t = try allocator.alloc(f32, stack_length);
+    defer allocator.free(master_t);
+    try checkpointReadExpectedF32Array(&reader, master_s, false);
+    try checkpointReadExpectedF32Array(&reader, master_t, false);
+    try checkpointValidateExpectedF32Array(&reader, stack_length, false);
+    try checkpointValidateExpectedF32Array(&reader, stack_length, false);
+    try checkpointValidateExpectedF32Array(&reader, stack_length, true);
+    try checkpointValidateExpectedF32Array(&reader, stack_length, true);
+
+    var model = try ModelFormat.init(allocator, "JAIDE Distributed Checkpoint", "Distributed trainer checkpoint");
+    errdefer model.deinit();
+    const rsf_ptr = try allocator.create(RSF);
+    var rsf_committed = false;
+    errdefer if (!rsf_committed) allocator.destroy(rsf_ptr);
+    rsf_ptr.* = try RSF.initWithConfig(allocator, rsf_dim, layer_count, .{});
+    model.setRSF(rsf_ptr);
+    rsf_committed = true;
+    for (rsf_ptr.ctrl.?.layers, 0..) |*layer, layer_index| {
+        const start = layer_index * matrix_length;
+        for (layer.s_weight.data, master_s[start .. start + matrix_length]) |*destination, source| destination.* = checkpointForwardShadow(source);
+        for (layer.t_weight.data, master_t[start .. start + matrix_length]) |*destination, source| destination.* = checkpointForwardShadow(source);
+        layer.clip_min = clip_min;
+        layer.clip_max = clip_max;
+    }
+    rsf_ptr.ctrl.?.cfg.clip_min = clip_min;
+    rsf_ptr.ctrl.?.cfg.clip_max = clip_max;
+
+    const has_embedding = try reader.readByte();
+    if (has_embedding != 1) return error.MissingCheckpointEmbedding;
+    const embedding_vocab_u64 = try reader.readInt(u64, .little);
+    const embedding_dim_u64 = try reader.readInt(u64, .little);
+    _ = try reader.readInt(u64, .little);
+    if (embedding_vocab_u64 != vocab_size_u64 or embedding_dim_u64 != model_dim_u64) return error.InvalidCheckpointEmbedding;
+    const embedding_elements = std.math.mul(usize, vocab_size, model_dim) catch return error.InvalidCheckpointEmbedding;
+    const embedding_state_bytes = std.math.mul(usize, embedding_elements, @sizeOf(f32) * 3) catch return error.InvalidCheckpointEmbedding;
+    if (embedding_state_bytes > stat.size) return error.InvalidCheckpointStructure;
+    const embedding_weights = try allocator.alloc(f32, embedding_elements);
+    defer allocator.free(embedding_weights);
+    try checkpointReadExpectedF32Array(&reader, embedding_weights, false);
+    for (embedding_weights) |*weight| weight.* = checkpointForwardShadow(weight.*);
+    try checkpointValidateExpectedF32Array(&reader, embedding_elements, false);
+    try checkpointValidateExpectedF32Array(&reader, embedding_elements, true);
+    model.embedding = try LearnedEmbedding.initWithWeights(allocator, vocab_size, model_dim, embedding_weights);
+
+    const has_target_source = try reader.readByte();
+    if (has_target_source > 1) return error.InvalidCheckpointEmbedding;
+    if (has_target_source == 1) {
+        const target_vocab = try reader.readInt(u64, .little);
+        const target_dim = try reader.readInt(u64, .little);
+        if (target_vocab != vocab_size_u64 or target_dim != model_dim_u64) return error.InvalidCheckpointEmbedding;
+        try checkpointValidateExpectedF32Array(&reader, embedding_elements, false);
+    }
+
+    var nonce: [32]u8 = undefined;
+    try reader.readNoEof(&nonce);
+    try checkpointSkipGraph(&reader);
+    try checkpointSkipGraph(&reader);
+
+    const tokenizer_length_u64 = try reader.readInt(u64, .little);
+    const tokenizer_length = std.math.cast(usize, tokenizer_length_u64) orelse return error.InvalidCheckpointTokenizer;
+    if (tokenizer_length == 0 or tokenizer_length_u64 > stat.size) return error.InvalidCheckpointTokenizer;
+    const tokenizer_data = try allocator.alloc(u8, tokenizer_length);
+    defer allocator.free(tokenizer_data);
+    try reader.readNoEof(tokenizer_data);
+
+    const tokenizer_path = try checkpointWriteTokenizerFile(allocator, tokenizer_data);
+    defer {
+        fs.cwd().deleteFile(tokenizer_path) catch {};
+        allocator.free(tokenizer_path);
+    }
+    const tokenizer_ptr = try allocator.create(MGT);
+    errdefer allocator.destroy(tokenizer_ptr);
+    tokenizer_ptr.* = try MGT.init(allocator, &.{}, &.{}, null, .english);
+    errdefer tokenizer_ptr.deinit();
+    try tokenizer_ptr.loadVocab(tokenizer_path);
+    if (tokenizer_ptr.vocabSize() != vocab_size) return error.InvalidCheckpointVocabulary;
+    if (try reader.readInt(u32, .little) != checkpoint_schema.TRAILER) return error.InvalidCheckpointTrailer;
+    if (reader.crc.final() != try reader.inner.readInt(u32, .little)) return error.CheckpointChecksumMismatch;
+    _ = reader.inner.readByte() catch |err| {
+        if (err != error.EndOfStream) return err;
+        model.setMGT(tokenizer_ptr);
+        return model;
+    };
+    return error.TrailingCheckpointData;
+}
+
+fn isDistributedCheckpoint(path: []const u8) !bool {
+    const file = try checkpointOpenReadFile(path);
+    defer file.close();
+
+    var magic: [8]u8 = undefined;
+    const bytes_read = file.read(&magic) catch return error.InvalidCheckpointStructure;
+    if (bytes_read != magic.len) return false;
+    return mem.eql(u8, magic[0..], DISTRIBUTED_CHECKPOINT_MAGIC[0..]);
+}
 
 pub const ServerConfig = struct {
     port: u16 = 8080,
@@ -35,6 +354,7 @@ pub const ServerConfig = struct {
     request_timeout_ms: u64 = 30000,
     batch_size: usize = 32,
     model_path: ?[]const u8 = null,
+    dataset_path: ?[]const u8 = null,
     rate_limit_per_minute: u32 = 10,
     max_request_size_bytes: usize = 16 * 1024 * 1024,
     require_api_key: bool = true,
@@ -298,6 +618,115 @@ const ConnectionContext = struct {
     client_addr: net.Address,
 };
 
+const LoadedInferenceState = struct {
+    allocator: Allocator,
+    model: ?ModelFormat = null,
+    ssi: ?SSI = null,
+    ranker: ?Ranker = null,
+    embedding: ?LearnedEmbedding = null,
+    nsir_graph: ?SelfSimilarRelationalGraph = null,
+    chaos_kernel: ?ChaosCoreKernel = null,
+    esso: ?EntangledStochasticSymmetryOptimizer = null,
+    surprise_memory: ?SurpriseMemoryManager = null,
+    temporal_graph: ?TemporalGraph = null,
+    verifier: ?*VerifiedInferenceEngine = null,
+    signal_engine: ?SignalPropagationEngine = null,
+    z_runtime: ?*ZRuntime = null,
+    fractal_lpu: ?FractalLPU = null,
+    r_gpu: ?RelationalGraphProcessingUnit = null,
+    vpu: ?VPU = null,
+    fnds_manager: ?FNDSManager = null,
+    crev_pipeline: ?CREVPipeline = null,
+    formal_verifier: ?*FormalVerificationEngine = null,
+    security_engine: ?*SecurityProofEngine = null,
+    quantum_adapter: ?QuantumTaskAdapter = null,
+
+    fn deinit(self: *LoadedInferenceState) void {
+        if (self.model) |*model| {
+            model.deinit();
+            self.model = null;
+        }
+        if (self.ssi) |*ssi| {
+            ssi.deinit();
+            self.ssi = null;
+        }
+        if (self.ranker) |*ranker| {
+            ranker.deinit();
+            self.ranker = null;
+        }
+        if (self.embedding) |*embedding| {
+            embedding.deinit();
+            self.embedding = null;
+        }
+        if (self.quantum_adapter) |*adapter| {
+            adapter.deinit();
+            self.quantum_adapter = null;
+        }
+        if (self.security_engine) |engine| {
+            engine.deinit();
+            self.allocator.destroy(engine);
+            self.security_engine = null;
+        }
+        if (self.formal_verifier) |verifier| {
+            verifier.deinit();
+            self.allocator.destroy(verifier);
+            self.formal_verifier = null;
+        }
+        if (self.crev_pipeline) |*pipeline| {
+            pipeline.deinit();
+            self.crev_pipeline = null;
+        }
+        if (self.fnds_manager) |*manager| {
+            manager.deinit();
+            self.fnds_manager = null;
+        }
+        if (self.vpu) |*vpu| {
+            vpu.deinit();
+            self.vpu = null;
+        }
+        if (self.signal_engine) |*engine| {
+            engine.deinit();
+            self.signal_engine = null;
+        }
+        if (self.temporal_graph) |*graph| {
+            graph.deinit();
+            self.temporal_graph = null;
+        }
+        if (self.surprise_memory) |*memory| {
+            memory.deinit();
+            self.surprise_memory = null;
+        }
+        if (self.esso) |*esso| {
+            esso.deinit();
+            self.esso = null;
+        }
+        if (self.verifier) |verifier| {
+            verifier.deinit();
+            self.verifier = null;
+        }
+        if (self.chaos_kernel) |*kernel| {
+            kernel.deinit();
+            self.chaos_kernel = null;
+        }
+        if (self.nsir_graph) |*graph| {
+            graph.deinit();
+            self.nsir_graph = null;
+        }
+        if (self.z_runtime) |runtime| {
+            runtime.deinit();
+            self.z_runtime = null;
+        }
+        if (self.fractal_lpu) |*lpu| {
+            lpu.deinit();
+            self.fractal_lpu = null;
+        }
+        if (self.r_gpu) |*gpu| {
+            gpu.deinit();
+            self.r_gpu = null;
+        }
+    }
+};
+
 pub const InferenceServer = struct {
     allocator: Allocator,
     config: ServerConfig,
@@ -323,6 +752,12 @@ pub const InferenceServer = struct {
     r_gpu: ?RelationalGraphProcessingUnit,
     active_connections: std.atomic.Value(u32),
     thread_pool: ?*Thread.Pool,
+    vpu: ?VPU,
+    fnds_manager: ?FNDSManager,
+    crev_pipeline: ?CREVPipeline,
+    formal_verifier: ?*FormalVerificationEngine,
+    security_engine: ?*SecurityProofEngine,
+    quantum_adapter: ?QuantumTaskAdapter,
 
     pub fn init(allocator: Allocator, config: ServerConfig) !InferenceServer {
         var api_key: ?[]const u8 = null;
@@ -368,6 +803,12 @@ pub const InferenceServer = struct {
             .r_gpu = null,
             .active_connections = std.atomic.Value(u32).init(0),
             .thread_pool = null,
+            .vpu = null,
+            .fnds_manager = null,
+            .crev_pipeline = null,
+            .formal_verifier = null,
+            .security_engine = null,
+            .quantum_adapter = null,
         };
     }
 
@@ -384,26 +825,46 @@ pub const InferenceServer = struct {
         if (self.embedding) |*emb| {
             emb.deinit();
         }
-        if (self.nsir_graph) |*graph| {
-            graph.deinit();
+        if (self.quantum_adapter) |*qa| {
+            qa.deinit();
         }
-        if (self.chaos_kernel) |*kernel| {
-            kernel.deinit();
+        if (self.security_engine) |se| {
+            se.deinit();
+            self.allocator.destroy(se);
         }
-        if (self.esso) |*esso_opt| {
-            esso_opt.deinit();
+        if (self.formal_verifier) |fv| {
+            fv.deinit();
+            self.allocator.destroy(fv);
         }
-        if (self.surprise_memory) |*sm| {
-            sm.deinit();
+        if (self.crev_pipeline) |*cp| {
+            cp.deinit();
         }
-        if (self.temporal_graph) |*tg| {
-            tg.deinit();
+        if (self.fnds_manager) |*fm| {
+            fm.deinit();
         }
-        if (self.verifier) |v| {
+        if (self.vpu) |*v| {
             v.deinit();
         }
         if (self.signal_engine) |*se| {
             se.deinit();
+        }
+        if (self.temporal_graph) |*tg| {
+            tg.deinit();
+        }
+        if (self.surprise_memory) |*sm| {
+            sm.deinit();
+        }
+        if (self.esso) |*esso_opt| {
+            esso_opt.deinit();
+        }
+        if (self.verifier) |v| {
+            v.deinit();
+        }
+        if (self.chaos_kernel) |*kernel| {
+            kernel.deinit();
+        }
+        if (self.nsir_graph) |*graph| {
+            graph.deinit();
         }
         if (self.z_runtime) |zr| {
             zr.deinit();
@@ -428,36 +889,156 @@ pub const InferenceServer = struct {
     }
 
     pub fn loadModel(self: *InferenceServer, path: []const u8) !void {
-        self.model = try importModel(path, self.allocator);
-        self.ssi = SSI.init(self.allocator);
-        self.ranker = try Ranker.init(self.allocator, 3, 8, 42);
+        var staged = LoadedInferenceState{ .allocator = self.allocator };
+        errdefer staged.deinit();
 
-        const dim = if (self.model.?.rsf) |rsf| (rsf.ctrl orelse return).dim else 256;
+        staged.model = if (try isDistributedCheckpoint(path))
+            try loadDistributedCheckpoint(self.allocator, path)
+        else
+            try importModel(path, self.allocator);
 
-        self.embedding = try LearnedEmbedding.init(self.allocator, 50000, dim, 42);
+        staged.embedding = staged.model.?.embedding orelse return error.MissingModelEmbedding;
+        staged.model.?.embedding = null;
 
-        self.nsir_graph = try SelfSimilarRelationalGraph.init(self.allocator);
-        self.chaos_kernel = ChaosCoreKernel.init(self.allocator);
-        self.esso = EntangledStochasticSymmetryOptimizer.init(
+        staged.ssi = SSI.init(self.allocator);
+        staged.ranker = try Ranker.init(self.allocator, 3, 8, 42);
+
+        const dim = if (staged.model.?.rsf) |rsf|
+            (rsf.ctrl orelse return error.MissingRSFControl).dim
+        else
+            256;
+
+        const source_vocab_size: usize = blk: {
+            if (staged.model.?.mgt) |mgt| {
+                const tokenizer_vocab = mgt.vocabSize();
+                if (tokenizer_vocab > 0) break :blk tokenizer_vocab;
+            }
+            const metadata_vocab = staged.model.?.metadata.mgt_vocab_size;
+            if (metadata_vocab > 0) break :blk metadata_vocab;
+            break :blk 50000;
+        };
+
+        if (staged.embedding.?.vocab_size != source_vocab_size or staged.embedding.?.dim != dim * 2) return error.ModelEmbeddingShapeMismatch;
+
+        staged.nsir_graph = try SelfSimilarRelationalGraph.init(self.allocator);
+        staged.chaos_kernel = ChaosCoreKernel.init(self.allocator);
+        staged.esso = EntangledStochasticSymmetryOptimizer.init(
             self.allocator,
             self.config.esso_initial_temp,
             self.config.esso_cooling_rate,
             self.config.esso_max_iterations,
         );
-        self.surprise_memory = SurpriseMemoryManager.init(self.allocator, &self.chaos_kernel.?.storage, &self.chaos_kernel.?.flow_analyzer);
-        self.temporal_graph = TemporalGraph.init(self.allocator);
-        self.signal_engine = SignalPropagationEngine.init(self.allocator, &self.nsir_graph.?, &self.chaos_kernel.?.flow_analyzer);
+        staged.surprise_memory = SurpriseMemoryManager.init(self.allocator, &staged.chaos_kernel.?.storage, &staged.chaos_kernel.?.flow_analyzer);
+        staged.temporal_graph = TemporalGraph.init(self.allocator);
+        staged.signal_engine = SignalPropagationEngine.init(self.allocator, &staged.nsir_graph.?, &staged.chaos_kernel.?.flow_analyzer);
 
         if (std.posix.getenv("JAIDE_VERIFY")) |v| {
             if (std.mem.eql(u8, v, "1")) {
-                self.verifier = try VerifiedInferenceEngine.init(self.allocator);
+                staged.verifier = try VerifiedInferenceEngine.init(self.allocator);
             }
         }
 
-        self.z_runtime = try ZRuntime.init(self.allocator);
+        staged.z_runtime = try ZRuntime.init(self.allocator);
 
-        self.fractal_lpu = FractalLPU.init(self.allocator, 65536, 1.5) catch null;
-        self.r_gpu = RelationalGraphProcessingUnit.init(self.allocator, 4, 4) catch null;
+        staged.fractal_lpu = FractalLPU.init(self.allocator, 65536, 1.5) catch null;
+        staged.r_gpu = RelationalGraphProcessingUnit.init(self.allocator, 4, 4) catch null;
+
+        staged.vpu = VPU.init(self.allocator) catch null;
+        staged.fnds_manager = FNDSManager.init(self.allocator) catch null;
+        if (staged.chaos_kernel) |*chaos_kernel| {
+            staged.crev_pipeline = CREVPipeline.init(self.allocator, chaos_kernel) catch null;
+        }
+        const fv_ptr = self.allocator.create(FormalVerificationEngine) catch null;
+        if (fv_ptr) |fv| {
+            if (FormalVerificationEngine.init(self.allocator)) |fv_val| {
+                fv.* = fv_val;
+                staged.formal_verifier = fv;
+            } else |_| {
+                self.allocator.destroy(fv);
+            }
+        }
+        const se_ptr = self.allocator.create(SecurityProofEngine) catch null;
+        if (se_ptr) |se| {
+            var security_committed = false;
+            errdefer if (!security_committed) self.allocator.destroy(se);
+            se.* = try SecurityProofEngine.init(self.allocator, .INTERNAL);
+            staged.security_engine = se;
+            security_committed = true;
+        }
+        if (staged.nsir_graph) |*graph| {
+            staged.quantum_adapter = QuantumTaskAdapter.init(self.allocator, graph);
+        }
+
+        self.inference_mutex.lock();
+        defer self.inference_mutex.unlock();
+
+        var previous = LoadedInferenceState{
+            .allocator = self.allocator,
+            .model = self.model,
+            .ssi = self.ssi,
+            .ranker = self.ranker,
+            .embedding = self.embedding,
+            .nsir_graph = self.nsir_graph,
+            .chaos_kernel = self.chaos_kernel,
+            .esso = self.esso,
+            .surprise_memory = self.surprise_memory,
+            .temporal_graph = self.temporal_graph,
+            .verifier = self.verifier,
+            .signal_engine = self.signal_engine,
+            .z_runtime = self.z_runtime,
+            .fractal_lpu = self.fractal_lpu,
+            .r_gpu = self.r_gpu,
+            .vpu = self.vpu,
+            .fnds_manager = self.fnds_manager,
+            .crev_pipeline = self.crev_pipeline,
+            .formal_verifier = self.formal_verifier,
+            .security_engine = self.security_engine,
+            .quantum_adapter = self.quantum_adapter,
+        };
+
+        self.model = staged.model;
+        self.ssi = staged.ssi;
+        self.ranker = staged.ranker;
+        self.embedding = staged.embedding;
+        self.nsir_graph = staged.nsir_graph;
+        self.chaos_kernel = staged.chaos_kernel;
+        self.esso = staged.esso;
+        self.surprise_memory = staged.surprise_memory;
+        self.temporal_graph = staged.temporal_graph;
+        self.verifier = staged.verifier;
+        self.signal_engine = staged.signal_engine;
+        self.z_runtime = staged.z_runtime;
+        self.fractal_lpu = staged.fractal_lpu;
+        self.r_gpu = staged.r_gpu;
+        self.vpu = staged.vpu;
+        self.fnds_manager = staged.fnds_manager;
+        self.crev_pipeline = staged.crev_pipeline;
+        self.formal_verifier = staged.formal_verifier;
+        self.security_engine = staged.security_engine;
+        self.quantum_adapter = staged.quantum_adapter;
+
+        staged.model = null;
+        staged.ssi = null;
+        staged.ranker = null;
+        staged.embedding = null;
+        staged.nsir_graph = null;
+        staged.chaos_kernel = null;
+        staged.esso = null;
+        staged.surprise_memory = null;
+        staged.temporal_graph = null;
+        staged.verifier = null;
+        staged.signal_engine = null;
+        staged.z_runtime = null;
+        staged.fractal_lpu = null;
+        staged.r_gpu = null;
+        staged.vpu = null;
+        staged.fnds_manager = null;
+        staged.crev_pipeline = null;
+        staged.formal_verifier = null;
+        staged.security_engine = null;
+        staged.quantum_adapter = null;
+
+        previous.deinit();
     }
 
     fn isModelLoaded(self: *const InferenceServer) bool {
@@ -549,7 +1130,7 @@ pub const InferenceServer = struct {
     fn setSocketTimeout(stream: net.Stream, timeout_ms: u64) void {
         const sec: i64 = @intCast(timeout_ms / 1000);
         const usec: i64 = @intCast((timeout_ms % 1000) * 1000);
-        var tv = std.posix.timeval{ .tv_sec = sec, .tv_usec = usec };
+        var tv = std.posix.timeval{ .sec = sec, .usec = usec };
         const optval = std.mem.asBytes(&tv);
         _ = std.posix.setsockopt(stream.handle, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, optval) catch {};
     }
@@ -886,9 +1467,9 @@ pub const InferenceServer = struct {
                     if (self.chaos_kernel) |*kernel| {
                         var orchestrator = ReasoningOrchestrator.init(self.allocator, graph, esso_opt, kernel);
                         defer orchestrator.deinit();
-                        var reasoning_cycles: usize = 50;
+                        var reasoning_cycles: usize = 1;
                         if (std.posix.getenv("JAIDE_REASONING_CYCLES")) |cycles_str| {
-                            reasoning_cycles = std.fmt.parseInt(usize, cycles_str, 10) catch 50;
+                            reasoning_cycles = std.fmt.parseInt(usize, cycles_str, 10) catch 1;
                         }
                         _ = orchestrator.runHierarchicalReasoning(reasoning_cycles) catch {};
                     }
@@ -940,6 +1521,93 @@ pub const InferenceServer = struct {
                 _ = zr.createVariable(var_name, null) catch {};
             }
 
+            if (self.vpu) |*v| {
+                if (self.nsir_graph) |*graph| {
+                    var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
+                    if (graph_embeddings_opt) |*embs| {
+                        defer embs.deinit();
+                        if (embs.items.len > 0) {
+                            const req_count = self.request_count.load(.monotonic);
+                            const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
+                            const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
+                            v.quantumVectorOps(embs.items, theta, phi);
+                            if (embs.items.len >= 2) {
+                                var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
+                                if (sim_matrix_opt) |*sm| {
+                                    defer {
+                                        for (sm.items) |*row| row.deinit();
+                                        sm.deinit();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (self.fnds_manager) |*fm| {
+                const tree_id_opt = fm.createTree(4, 3) catch null;
+                if (tree_id_opt) |tid| {
+                    const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
+                    var node_id_buf: [64]u8 = undefined;
+                    const req_count = self.request_count.load(.monotonic);
+                    const node_id = std.fmt.bufPrint(&node_id_buf, "inf_{d}", .{req_count}) catch "inf_node";
+                    _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
+                    fm.createIndex("inference_patterns") catch {};
+                    const pattern_len = @min(req_bytes.len, 32);
+                    if (pattern_len > 0) {
+                        var loc = PatternLocation.init(
+                            self.allocator,
+                            tid,
+                            0,
+                            node_id,
+                            0,
+                            pattern_len,
+                            1.0,
+                        ) catch null;
+                        if (loc) |*loc_val| {
+                            var loc_added = false;
+                            defer if (!loc_added) loc_val.deinit();
+                            fm.addPatternToIndex("inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
+                            loc_added = true;
+                        }
+                    }
+                }
+            }
+
+            if (self.crev_pipeline) |*cp| {
+                _ = cp.processTextStream(request.text) catch {};
+            }
+
+            if (self.formal_verifier) |fv| {
+                if (self.nsir_graph) |*graph| {
+                    _ = fv.verifyGraph(graph) catch {};
+                }
+            }
+
+            if (self.security_engine) |se| {
+                if (self.nsir_graph) |*graph| {
+                    _ = se.proveInformationFlowSecurity(graph) catch {};
+                }
+            }
+
+            if (self.quantum_adapter) |*qa| {
+                var subgraphs_opt = qa.identifyQuantumSubgraphs() catch null;
+                if (subgraphs_opt) |*sgs| {
+                    defer {
+                        for (sgs.items) |*sg| sg.deinit();
+                        sgs.deinit();
+                    }
+                    for (sgs.items) |*sg| {
+                        var task_result = qa.executeQuantumTask(sg) catch continue;
+                        defer task_result.deinit();
+                        if (task_result.success) {
+                            qa.applyResultsToGraph(sg, &task_result) catch {};
+                        }
+                    }
+                }
+            }
+
             boostAboveMean(input_tensor.data);
 
             embeddings = try allocator.alloc(f32, @min(dim, 128));
@@ -978,30 +1646,44 @@ pub const InferenceServer = struct {
         while (gen_step < max_new_tokens) : (gen_step += 1) {
             var next_token: u32 = 0;
 
-            if (self.model.?.rsf != null) {
+            if (self.model.?.rsf != null and self.embedding != null) {
                 const dim = (self.model.?.rsf.?.ctrl orelse break).dim;
+                const flow_width = dim * 2;
 
-                var step_emb = if (self.embedding) |*emb|
-                    emb.forward(allocator, generated.items, generated.items.len) catch null
-                else
-                    null;
+                const context_start = if (generated.items.len > 0) generated.items.len - 1 else 0;
+                const context_tokens = generated.items[context_start..];
+
+                var step_emb = self.embedding.?.forward(allocator, context_tokens, context_tokens.len) catch null;
                 defer if (step_emb) |*t| t.deinit();
 
                 if (step_emb) |et| {
-                    var step_tensor = blk: {
-                        var t = Tensor.init(allocator, &.{ 1, dim * 2 }) catch break;
-                        const copy_len = @min(et.data.len, t.data.len);
-                        @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
-                        if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
-                        break :blk t;
-                    };
+                    var step_tensor = Tensor.init(allocator, &.{ 1, flow_width }) catch break;
                     defer step_tensor.deinit();
 
-                    self.model.?.rsf.?.forward(&step_tensor) catch {};
+                    const row_start = if (et.data.len >= flow_width) et.data.len - flow_width else 0;
+                    const source_row = et.data[row_start..];
+                    const copy_len = @min(source_row.len, flow_width);
+                    @memcpy(step_tensor.data[0..copy_len], source_row[0..copy_len]);
+                    if (copy_len < flow_width) @memset(step_tensor.data[copy_len..], 0.0);
 
-                    if (self.nsir_graph) |*graph| {
-                        const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
-                        _ = graph.encodeInformation(tensor_bytes) catch {};
+                    const forward_ok = if (self.model.?.rsf.?.forward(&step_tensor)) |_| true else |_| false;
+
+                    if (forward_ok) {
+                        if (self.nsir_graph) |*graph| {
+                            const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
+                            _ = graph.encodeInformation(tensor_bytes) catch {};
+                        }
+
+                        const inversion_consistent = self.symplecticInversionDriftPasses(
+                            allocator,
+                            source_row,
+                            copy_len,
+                            flow_width,
+                            step_tensor.data,
+                        );
+                        if (inversion_consistent) {
+                            next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
+                        }
                     }
                 }
             }
@@ -1190,6 +1872,93 @@ pub const InferenceServer = struct {
                         const tensor_bytes = std.mem.sliceAsBytes(input_tensor.data);
                         _ = graph.encodeInformation(tensor_bytes) catch {};
                     }
+
+                    if (self.vpu) |*v| {
+                        if (self.nsir_graph) |*graph| {
+                            var graph_embeddings_opt = v.computeGraphEmbeddings(graph) catch null;
+                            if (graph_embeddings_opt) |*embs| {
+                                defer embs.deinit();
+                                if (embs.items.len > 0) {
+                                    const req_count = self.request_count.load(.monotonic);
+                                    const theta: f64 = @as(f64, @floatFromInt(req_count % 314)) / 100.0;
+                                    const phi: f64 = @as(f64, @floatFromInt(req_count % 628)) / 100.0;
+                                    v.quantumVectorOps(embs.items, theta, phi);
+                                    if (embs.items.len >= 2) {
+                                        var sim_matrix_opt = v.computeSimilarityMatrix(embs.items) catch null;
+                                        if (sim_matrix_opt) |*sm| {
+                                            defer {
+                                                for (sm.items) |*row| row.deinit();
+                                                sm.deinit();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (self.fnds_manager) |*fm| {
+                        const tree_id_opt = fm.createTree(4, 3) catch null;
+                        if (tree_id_opt) |tid| {
+                            const req_bytes = std.mem.sliceAsBytes(input_tensor.data);
+                            var node_id_buf: [64]u8 = undefined;
+                            const req_count = self.request_count.load(.monotonic);
+                            const node_id = std.fmt.bufPrint(&node_id_buf, "batch_{d}_{d}", .{ req_count, ti }) catch "batch_node";
+                            _ = fm.insertIntoTree(tid, node_id, req_bytes, 0) catch {};
+                            fm.createIndex("batch_inference_patterns") catch {};
+                            const pattern_len = @min(req_bytes.len, 32);
+                            if (pattern_len > 0) {
+                                var loc = PatternLocation.init(
+                                    self.allocator,
+                                    tid,
+                                    0,
+                                    node_id,
+                                    0,
+                                    pattern_len,
+                                    1.0,
+                                ) catch null;
+                                if (loc) |*loc_val| {
+                                    var loc_added = false;
+                                    defer if (!loc_added) loc_val.deinit();
+                                    fm.addPatternToIndex("batch_inference_patterns", req_bytes[0..pattern_len], loc_val.*) catch {};
+                                    loc_added = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if (self.crev_pipeline) |*cp| {
+                        _ = cp.processTextStream(batch_req.texts[ti]) catch {};
+                    }
+
+                    if (self.formal_verifier) |fv| {
+                        if (self.nsir_graph) |*graph| {
+                            _ = fv.verifyGraph(graph) catch {};
+                        }
+                    }
+
+                    if (self.security_engine) |se| {
+                        if (self.nsir_graph) |*graph| {
+                            _ = se.proveInformationFlowSecurity(graph) catch {};
+                        }
+                    }
+
+                    if (self.quantum_adapter) |*qa| {
+                        var subgraphs_opt = qa.identifyQuantumSubgraphs() catch null;
+                        if (subgraphs_opt) |*sgs| {
+                            defer {
+                                for (sgs.items) |*sg| sg.deinit();
+                                sgs.deinit();
+                            }
+                            for (sgs.items) |*sg| {
+                                var task_result = qa.executeQuantumTask(sg) catch continue;
+                                defer task_result.deinit();
+                                if (task_result.success) {
+                                    qa.applyResultsToGraph(sg, &task_result) catch {};
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1201,30 +1970,44 @@ pub const InferenceServer = struct {
             while (gen_step < max_gen_tokens) : (gen_step += 1) {
                 var next_token: u32 = 0;
 
-                if (self.model.?.rsf != null) {
+                if (self.model.?.rsf != null and self.embedding != null) {
                     const dim = (self.model.?.rsf.?.ctrl orelse break).dim;
+                    const flow_width = dim * 2;
 
-                    var step_emb = if (self.embedding) |*emb|
-                        emb.forward(allocator, generated.items, generated.items.len) catch null
-                    else
-                        null;
+                    const context_start = if (generated.items.len > 0) generated.items.len - 1 else 0;
+                    const context_tokens = generated.items[context_start..];
+
+                    var step_emb = self.embedding.?.forward(allocator, context_tokens, context_tokens.len) catch null;
                     defer if (step_emb) |*t| t.deinit();
 
                     if (step_emb) |et| {
-                        var step_tensor = blk: {
-                            var t = Tensor.init(allocator, &.{ 1, dim * 2 }) catch break;
-                            const copy_len = @min(et.data.len, t.data.len);
-                            @memcpy(t.data[0..copy_len], et.data[0..copy_len]);
-                            if (copy_len < t.data.len) @memset(t.data[copy_len..], 0.0);
-                            break :blk t;
-                        };
+                        var step_tensor = Tensor.init(allocator, &.{ 1, flow_width }) catch break;
                         defer step_tensor.deinit();
 
-                        self.model.?.rsf.?.forward(&step_tensor) catch {};
+                        const row_start = if (et.data.len >= flow_width) et.data.len - flow_width else 0;
+                        const source_row = et.data[row_start..];
+                        const copy_len = @min(source_row.len, flow_width);
+                        @memcpy(step_tensor.data[0..copy_len], source_row[0..copy_len]);
+                        if (copy_len < flow_width) @memset(step_tensor.data[copy_len..], 0.0);
 
-                        if (self.nsir_graph) |*graph| {
-                            const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
-                            _ = graph.encodeInformation(tensor_bytes) catch {};
+                        const forward_ok = if (self.model.?.rsf.?.forward(&step_tensor)) |_| true else |_| false;
+
+                        if (forward_ok) {
+                            if (self.nsir_graph) |*graph| {
+                                const tensor_bytes = std.mem.sliceAsBytes(step_tensor.data);
+                                _ = graph.encodeInformation(tensor_bytes) catch {};
+                            }
+
+                            const inversion_consistent = self.symplecticInversionDriftPasses(
+                                allocator,
+                                source_row,
+                                copy_len,
+                                flow_width,
+                                step_tensor.data,
+                            );
+                            if (inversion_consistent) {
+                                next_token = self.selectTokenFromFlowState(step_tensor.data) catch 0;
+                            }
                         }
                     }
                 }
@@ -1358,6 +2141,110 @@ pub const InferenceServer = struct {
         _ = stream.writeAll(response_buf.items) catch {};
     }
 
+    fn symplecticInversionDriftPasses(
+        self: *InferenceServer,
+        allocator: Allocator,
+        source_row: []const f32,
+        copy_len: usize,
+        flow_width: usize,
+        output: []const f32,
+    ) bool {
+        if (flow_width == 0 or output.len < flow_width) return false;
+        const model = if (self.model) |*m| m else return false;
+        const rsf = if (model.rsf) |*r| r else return false;
+        var check = Tensor.init(allocator, &.{ 1, flow_width }) catch return false;
+        defer check.deinit();
+        if (check.data.len < flow_width) return false;
+        @memcpy(check.data[0..flow_width], output[0..flow_width]);
+        rsf.*.inverse(&check) catch return false;
+        var max_drift: f64 = 0.0;
+        var ref_square_sum: f64 = 0.0;
+        var index: usize = 0;
+        while (index < flow_width) : (index += 1) {
+            const expected: f32 = if (index < copy_len and index < source_row.len) source_row[index] else 0.0;
+            const observed: f32 = check.data[index];
+            if (!std.math.isFinite(observed) or !std.math.isFinite(expected)) return false;
+            const delta = @as(f64, observed) - @as(f64, expected);
+            const magnitude = @abs(delta);
+            if (magnitude > max_drift) max_drift = magnitude;
+            ref_square_sum += @as(f64, expected) * @as(f64, expected);
+        }
+        const rms_reference = @sqrt(ref_square_sum / @as(f64, @floatFromInt(flow_width)));
+        const tolerance = 0.05 * @max(rms_reference, 1.0);
+        return max_drift <= tolerance;
+    }
+
+    fn selectTokenFromFlowState(self: *InferenceServer, flow_state: []const f32) !u32 {
+        if (self.embedding == null) return 0;
+        const source = &self.embedding.?;
+        const width = source.dim;
+        if (width == 0 or flow_state.len < width) return 0;
+        if (source.vocab_size <= RESERVED_TOKEN_COUNT) return 0;
+
+        const state_row = flow_state[0..width];
+        var state_norm_sq: f64 = 0.0;
+        for (state_row) |value| {
+            if (!std.math.isFinite(value)) return 0;
+            state_norm_sq += @as(f64, value) * @as(f64, value);
+        }
+        if (!(state_norm_sq > 0.0)) return 0;
+        const state_norm = @sqrt(state_norm_sq);
+
+        var best_token: u32 = 0;
+        var best_similarity: f64 = -std.math.inf(f64);
+        var found_candidate = false;
+
+        var token_index: usize = RESERVED_TOKEN_COUNT;
+        while (token_index < source.vocab_size) : (token_index += 1) {
+            const row_start = token_index * width;
+            const row_end = row_start + width;
+            if (row_end > source.weight.data.len) break;
+            const candidate_row = source.weight.data[row_start..row_end];
+
+            var dot: f64 = 0.0;
+            var candidate_norm_sq: f64 = 0.0;
+            var row_finite = true;
+            const vec_len = candidate_row.len - (candidate_row.len % 4);
+            var dot_vec: @Vector(4, f64) = @splat(0.0);
+            var norm_vec: @Vector(4, f64) = @splat(0.0);
+            var scan: usize = 0;
+            while (scan < vec_len) : (scan += 4) {
+                const block_f32: @Vector(4, f32) = candidate_row[scan..][0..4].*;
+                const state_f32: @Vector(4, f32) = state_row[scan..][0..4].*;
+                const block: @Vector(4, f64) = @floatCast(block_f32);
+                const state_block: @Vector(4, f64) = @floatCast(state_f32);
+                dot_vec += block * state_block;
+                norm_vec += block * block;
+            }
+            dot += @reduce(.Add, dot_vec);
+            candidate_norm_sq += @reduce(.Add, norm_vec);
+            while (scan < candidate_row.len) : (scan += 1) {
+                const promoted: f64 = @floatCast(candidate_row[scan]);
+                dot += promoted * @as(f64, state_row[scan]);
+                candidate_norm_sq += promoted * promoted;
+            }
+            for (candidate_row) |value| {
+                if (!std.math.isFinite(value)) {
+                    row_finite = false;
+                    break;
+                }
+            }
+            if (!row_finite) continue;
+            if (!(candidate_norm_sq > 0.0)) continue;
+
+            const similarity = dot / (state_norm * @sqrt(candidate_norm_sq));
+            if (!std.math.isFinite(similarity)) continue;
+            if (similarity > best_similarity) {
+                best_similarity = similarity;
+                best_token = @intCast(token_index);
+                found_candidate = true;
+            }
+        }
+
+        if (!found_candidate) return 0;
+        return best_token;
+    }
+
     fn sendError(self: *InferenceServer, stream: net.Stream, message: []const u8, status_code: u16) !void {
         var json_list = std.ArrayList(u8).init(self.allocator);
         defer json_list.deinit();
@@ -1471,3 +2358,9 @@ pub const BatchInferenceRequest = struct {
         allocator.free(self.texts);
     }
 };
+
+test "distributed checkpoint forward shadows match f16 storage" {
+    try std.testing.expectEqual(@as(f32, 65504.0), checkpointForwardShadow(70000.0));
+    try std.testing.expectEqual(@as(f32, -65504.0), checkpointForwardShadow(-70000.0));
+    try std.testing.expectEqual(@as(f32, @floatCast(@as(f16, @floatCast(0.12345)))), checkpointForwardShadow(0.12345));
+}

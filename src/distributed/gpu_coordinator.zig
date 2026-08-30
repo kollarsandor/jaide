@@ -1,6 +1,5 @@
 const std = @import("std");
 const nccl = @import("nccl_bindings.zig");
-const Allocator = std.mem.Allocator;
 
 fn constOpaquePtrFrom(value: anytype) !*const anyopaque {
     const T = @TypeOf(value);
@@ -80,11 +79,8 @@ pub const GPUCoordinator = struct {
     device_id: i32,
     nccl_comm: ?*nccl.ncclComm,
     cuda_stream: ?*anyopaque,
-    barrier_buffer: ?*anyopaque,
 
-    pub fn init(allocator: Allocator, world_size: usize, rank: usize, nccl_id: nccl.ncclUniqueId) !GPUCoordinator {
-        _ = allocator;
-
+    pub fn init(world_size: usize, rank: usize, local_rank: usize, nccl_id: nccl.ncclUniqueId) !GPUCoordinator {
         if (world_size == 0) {
             return error.InvalidWorldSize;
         }
@@ -105,7 +101,10 @@ pub const GPUCoordinator = struct {
         }
 
         const local_device_count: usize = @intCast(device_count);
-        const device_id_usize: usize = rank % local_device_count;
+        if (local_rank >= local_device_count) {
+            return error.LocalRankExceedsDeviceCount;
+        }
+        const device_id_usize: usize = local_rank;
         if (device_id_usize > @as(usize, @intCast(std.math.maxInt(i32)))) {
             return error.DeviceIdOutOfRange;
         }
@@ -113,33 +112,34 @@ pub const GPUCoordinator = struct {
 
         try checkCuda(nccl.cudaSetDevice(device_id), "cudaSetDevice", error.CudaSetDeviceFailed);
 
-        var nccl_comm_local: *nccl.ncclComm = undefined;
-        try checkNccl(
-            nccl.ncclCommInitRank(&nccl_comm_local, @intCast(world_size), nccl_id, @intCast(rank)),
-            "ncclCommInitRank",
-            error.NCCLCommInitFailed,
-        );
-        errdefer logNcclFailure(nccl.ncclCommDestroy(nccl_comm_local), "ncclCommDestroy(init rollback)");
+        // Single-GPU mode: skip ncclCommInitRank entirely when world_size==1.
+        // ncclCommInitRank probes the network stack (InfiniBand, shared memory,
+        // etc.) even for a single rank, producing warnings and wasting ~0.5 s.
+        // For world_size>1 we still initialize NCCL normally.
+        var nccl_comm_opt: ?*nccl.ncclComm = null;
+        if (world_size > 1) {
+            var nccl_comm_local: *nccl.ncclComm = undefined;
+            try checkNccl(
+                nccl.ncclCommInitRank(&nccl_comm_local, @intCast(world_size), nccl_id, @intCast(rank)),
+                "ncclCommInitRank",
+                error.NCCLCommInitFailed,
+            );
+            errdefer logNcclFailure(nccl.ncclCommDestroy(nccl_comm_local), "ncclCommDestroy(init rollback)");
+            nccl_comm_opt = nccl_comm_local;
+        } else {
+            std.debug.print("[GPUCoordinator] world_size=1: single-GPU mode; skipping ncclCommInitRank\n", .{});
+        }
 
         var cuda_stream_local: *anyopaque = undefined;
         try checkCuda(nccl.cudaStreamCreate(&cuda_stream_local), "cudaStreamCreate", error.CudaStreamCreateFailed);
         errdefer logCudaFailure(nccl.cudaStreamDestroy(cuda_stream_local), "cudaStreamDestroy(init rollback)");
 
-        var barrier_buf_local: ?*anyopaque = null;
-        try checkCuda(nccl.cudaMalloc(&barrier_buf_local, @sizeOf(f32)), "cudaMalloc(barrier)", error.CudaMallocFailed);
-        const barrier_buffer = barrier_buf_local orelse return error.CudaMallocFailed;
-        errdefer logCudaFailure(nccl.cudaFree(barrier_buffer), "cudaFree(barrier init rollback)");
-
-        try checkCuda(nccl.cudaMemset(barrier_buffer, 0, @sizeOf(f32)), "cudaMemset(barrier)", error.CudaMemsetFailed);
-        try checkCuda(nccl.cudaDeviceSynchronize(), "cudaDeviceSynchronize(barrier init)", error.CudaSynchronizeFailed);
-
         return GPUCoordinator{
             .world_size = world_size,
             .rank = rank,
             .device_id = device_id,
-            .nccl_comm = nccl_comm_local,
+            .nccl_comm = nccl_comm_opt,
             .cuda_stream = cuda_stream_local,
-            .barrier_buffer = barrier_buffer,
         };
     }
 
@@ -148,11 +148,6 @@ pub const GPUCoordinator = struct {
 
         if (self.cuda_stream) |stream| {
             logCudaFailure(nccl.cudaStreamSynchronize(stream), "cudaStreamSynchronize(deinit)");
-        }
-
-        if (self.barrier_buffer) |buffer| {
-            logCudaFailure(nccl.cudaFree(buffer), "cudaFree(barrier)");
-            self.barrier_buffer = null;
         }
 
         if (self.nccl_comm) |comm| {
@@ -238,16 +233,6 @@ pub const GPUCoordinator = struct {
         try self.doMemcpy(dst_ptr, src_ptr, size, nccl.cudaMemcpyKind.cudaMemcpyDeviceToHost, "cudaMemcpyDeviceToHost");
     }
 
-    pub fn copyDeviceToDevice(self: *GPUCoordinator, dst: anytype, src: anytype, size: usize) !void {
-        if (size == 0) {
-            return;
-        }
-
-        const dst_ptr = try opaquePtrFrom(dst);
-        const src_ptr = try constOpaquePtrFrom(src);
-        try self.doMemcpy(dst_ptr, src_ptr, size, nccl.cudaMemcpyKind.cudaMemcpyDeviceToDevice, "cudaMemcpyDeviceToDevice");
-    }
-
     fn doAllReduce(
         self: *GPUCoordinator,
         send_buf: *const anyopaque,
@@ -258,6 +243,23 @@ pub const GPUCoordinator = struct {
         comptime tag: []const u8,
     ) !void {
         if (count == 0) {
+            return;
+        }
+        // For world_size==1 the local value is already the global value.
+        // Copy send→recv in case the caller passed distinct buffers, then return.
+        if (self.world_size == 1) {
+            if (send_buf != recv_buf) {
+                const elem_bytes: usize = switch (dtype) {
+                    .ncclFloat16 => 2,
+                    .ncclFloat32 => 4,
+                    else => 4,
+                };
+                try checkCuda(
+                    nccl.cudaMemcpy(recv_buf, send_buf, try std.math.mul(usize, count, elem_bytes), nccl.cudaMemcpyKind.cudaMemcpyDeviceToDevice),
+                    tag ++ "(single-rank-copy)",
+                    error.CudaMemcpyFailed,
+                );
+            }
             return;
         }
 
@@ -276,107 +278,8 @@ pub const GPUCoordinator = struct {
         try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat32, .ncclSum, "ncclAllReduceFloat32Sum");
     }
 
-    pub fn allReduceFloat16(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
-        try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat16, .ncclSum, "ncclAllReduceFloat16Sum");
-    }
-
-    /// In-place average across ranks (NCCL ncclAvg op, available since 2.10).
-    /// The result on every rank equals (sum of inputs) / world_size, computed
-    /// without leaving the GPU.
-    pub fn allReduceFloat16Avg(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
-        try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat16, .ncclAvg, "ncclAllReduceFloat16Avg");
-    }
-
-    pub fn allReduceFloat32Avg(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
-        try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat32, .ncclAvg, "ncclAllReduceFloat32Avg");
-    }
-
     pub fn allReduceFloat32Max(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
         try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat32, .ncclMax, "ncclAllReduceFloat32Max");
-    }
-
-    pub fn allReduceFloat32Min(self: *GPUCoordinator, send_buf: *const anyopaque, recv_buf: *anyopaque, count: usize) !void {
-        try self.doAllReduce(send_buf, recv_buf, count, .ncclFloat32, .ncclMin, "ncclAllReduceFloat32Min");
-    }
-
-    fn doBroadcast(
-        self: *GPUCoordinator,
-        send_buf: *const anyopaque,
-        recv_buf: *anyopaque,
-        count: usize,
-        dtype: nccl.ncclDataType_t,
-        root: usize,
-        comptime tag: []const u8,
-    ) !void {
-        if (count == 0) {
-            return;
-        }
-        if (root >= self.world_size) {
-            return error.InvalidRootRank;
-        }
-        if (root > @as(usize, @intCast(std.math.maxInt(c_int)))) {
-            return error.InvalidRootRank;
-        }
-
-        const comm = try self.requireComm();
-        const stream = try self.requireStream();
-        try self.setDevice();
-
-        try checkNccl(
-            nccl.ncclBroadcast(send_buf, recv_buf, count, dtype, @intCast(root), comm, stream),
-            tag,
-            error.NCCLBroadcastFailed,
-        );
-    }
-
-    pub fn broadcastFloat32(self: *GPUCoordinator, buf: *anyopaque, count: usize, root: usize) !void {
-        try self.doBroadcast(buf, buf, count, .ncclFloat32, root, "ncclBroadcastFloat32");
-    }
-
-    pub fn broadcastFloat16(self: *GPUCoordinator, buf: *anyopaque, count: usize, root: usize) !void {
-        try self.doBroadcast(buf, buf, count, .ncclFloat16, root, "ncclBroadcastFloat16");
-    }
-
-    pub fn allGatherFloat32(
-        self: *GPUCoordinator,
-        send_buf: *const anyopaque,
-        recv_buf: *anyopaque,
-        send_count: usize,
-    ) !void {
-        if (send_count == 0) {
-            return;
-        }
-
-        const comm = try self.requireComm();
-        const stream = try self.requireStream();
-        try self.setDevice();
-
-        try checkNccl(
-            nccl.ncclAllGather(send_buf, recv_buf, send_count, .ncclFloat32, comm, stream),
-            "ncclAllGatherFloat32",
-            error.NCCLAllGatherFailed,
-        );
-    }
-
-    pub fn reduceScatterFloat32(
-        self: *GPUCoordinator,
-        send_buf: *const anyopaque,
-        recv_buf: *anyopaque,
-        recv_count: usize,
-    ) !void {
-        if (recv_count == 0) {
-            return;
-        }
-
-        const comm = try self.requireComm();
-        const stream = try self.requireStream();
-        try self.setDevice();
-
-        try checkNccl(
-            nccl.ncclReduceScatter(send_buf, recv_buf, recv_count, .ncclFloat32, .ncclSum, comm, stream),
-            "ncclReduceScatterFloat32Sum",
-            error.NCCLReduceScatterFailed,
-        );
     }
 
     pub fn synchronize(self: *GPUCoordinator) !void {
@@ -385,37 +288,11 @@ pub const GPUCoordinator = struct {
 
         try checkCuda(nccl.cudaStreamSynchronize(stream), "cudaStreamSynchronize", error.CudaSynchronizeFailed);
 
-        if (nccl.cudaGetLastError() != .cudaSuccess) {
-            try checkCuda(nccl.cudaGetLastError(), "cudaGetLastError", error.CudaSynchronizeFailed);
-        }
-    }
-
-    pub fn deviceSynchronize(self: *GPUCoordinator) !void {
-        try self.setDevice();
-        try checkCuda(nccl.cudaDeviceSynchronize(), "cudaDeviceSynchronize", error.CudaSynchronizeFailed);
-
-        if (nccl.cudaGetLastError() != .cudaSuccess) {
-            try checkCuda(nccl.cudaGetLastError(), "cudaGetLastError(device)", error.CudaSynchronizeFailed);
-        }
-    }
-
-    pub fn barrier(self: *GPUCoordinator) !void {
-        const buf = self.barrier_buffer orelse return error.CoordinatorNotInitialized;
-        const comm = try self.requireComm();
-        const stream = try self.requireStream();
-
-        try self.setDevice();
-
-        try checkNccl(
-            nccl.ncclAllReduce(buf, buf, 1, .ncclFloat32, .ncclSum, comm, stream),
-            "ncclAllReduceBarrier",
-            error.NCCLAllReduceFailed,
-        );
-        try checkCuda(nccl.cudaStreamSynchronize(stream), "cudaStreamSynchronize(barrier)", error.CudaSynchronizeFailed);
+        const pending_err = nccl.cudaGetLastError();
+        try checkCuda(pending_err, "cudaGetLastError", error.CudaSynchronizeFailed);
     }
 
     pub fn isRoot(self: *const GPUCoordinator) bool {
         return self.rank == 0;
     }
 };
-

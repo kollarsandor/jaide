@@ -1263,7 +1263,7 @@ pub const CREVPipeline = struct {
             for (self.relation_patterns.items) |pattern| {
                 if (matchPatternMorphemeAware(sentence, pattern.pattern, self.allocator)) |m| {
                     const match_len = m.match_end - m.match_start;
-                    const best_len = if (best_match) |bm| bm.match_end - bm.match_start else usize(0);
+                    const best_len = if (best_match) |bm| bm.match_end - bm.match_start else @as(usize, 0);
                     if (best_match == null or match_len > best_len) {
                         best_match = .{ .match_start = m.match_start, .match_end = m.match_end, .pat = pattern };
                     }
@@ -1313,12 +1313,12 @@ pub const CREVPipeline = struct {
             triplets.deinit();
         }
 
-        var lines = std.mem.split(u8, data, "\n");
+        var lines = std.mem.splitSequence(u8, data, "\n");
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;
 
-            var parts = std.mem.split(u8, trimmed, ",");
+            var parts = std.mem.splitSequence(u8, trimmed, ",");
             var fields = ArrayList([]const u8).init(self.allocator);
             defer fields.deinit();
 
@@ -1364,7 +1364,7 @@ pub const CREVPipeline = struct {
             triplets.deinit();
         }
 
-        var lines = std.mem.split(u8, metadata, "\n");
+        var lines = std.mem.splitSequence(u8, metadata, "\n");
         while (lines.next()) |line| {
             const trimmed = std.mem.trim(u8, line, " \t\r");
             if (trimmed.len == 0) continue;

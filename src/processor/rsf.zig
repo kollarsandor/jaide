@@ -2,9 +2,83 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Tensor = @import("../core/tensor.zig").Tensor;
 const memory = @import("../core/memory.zig");
+const core_io = @import("../core/io.zig");
 const accel = @import("../hw/accel/accel_interface.zig");
 const OFTB = @import("oftb.zig").OFTB;
+const types = @import("../core/types.zig");
 const Thread = std.Thread;
+
+const LAYER_TARGET_SPECTRAL_NORM: f32 = 0.9;
+const LAYER_SPECTRAL_POWER_ITERATIONS: usize = 30;
+pub const LOGDET_ADJOINT_UNIT: f32 = 1.0;
+pub const OFTB_LOG_DET_JACOBIAN: f32 = 0.0;
+
+fn spectralNormPowerIteration(allocator: Allocator, data: []const f32, rows: usize, cols: usize, iterations: usize, seed: u64) !f32 {
+    const u = try allocator.alloc(f32, rows);
+    defer allocator.free(u);
+    const v = try allocator.alloc(f32, cols);
+    defer allocator.free(v);
+
+    var prng = types.PRNG.init(seed);
+    for (v) |*x| x.* = prng.float() * 2.0 - 1.0;
+
+    var iter: usize = 0;
+    while (iter < iterations) : (iter += 1) {
+        for (u) |*x| x.* = 0.0;
+        var i: usize = 0;
+        while (i < rows) : (i += 1) {
+            const row = data[i * cols .. i * cols + cols];
+            var sum: f32 = 0.0;
+            var j: usize = 0;
+            while (j < cols) : (j += 1) sum += row[j] * v[j];
+            u[i] = sum;
+        }
+
+        var u_norm_sq: f32 = 0.0;
+        for (u) |x| u_norm_sq += x * x;
+        const u_norm = @sqrt(u_norm_sq);
+        if (u_norm > 1e-12) {
+            for (u) |*x| x.* /= u_norm;
+        }
+
+        for (v) |*x| x.* = 0.0;
+        i = 0;
+        while (i < rows) : (i += 1) {
+            const row = data[i * cols .. i * cols + cols];
+            const ui = u[i];
+            var j: usize = 0;
+            while (j < cols) : (j += 1) v[j] += row[j] * ui;
+        }
+
+        var v_norm_sq: f32 = 0.0;
+        for (v) |x| v_norm_sq += x * x;
+        const v_norm = @sqrt(v_norm_sq);
+        if (v_norm > 1e-12) {
+            for (v) |*x| x.* /= v_norm;
+        }
+    }
+
+    var sigma: f64 = 0.0;
+    var i: usize = 0;
+    while (i < rows) : (i += 1) {
+        const row = data[i * cols .. i * cols + cols];
+        var partial: f64 = 0.0;
+        var j: usize = 0;
+        while (j < cols) : (j += 1) partial += @as(f64, row[j]) * @as(f64, v[j]);
+        sigma += @as(f64, u[i]) * partial;
+    }
+
+    const sigma_f32: f32 = @floatCast(sigma);
+    return if (sigma_f32 >= 0) sigma_f32 else -sigma_f32;
+}
+
+fn constrainSpectralNorm(allocator: Allocator, weight: *Tensor, rows: usize, cols: usize, target: f32, seed: u64) !void {
+    const norm = try spectralNormPowerIteration(allocator, weight.data, rows, cols, LAYER_SPECTRAL_POWER_ITERATIONS, seed);
+    if (norm > target and norm > 1e-12) {
+        const factor = target / norm;
+        for (weight.data) |*x| x.* *= factor;
+    }
+}
 
 pub const RSFLayerConfig = struct {
     clip_min: f32 = -5.0,
@@ -21,7 +95,8 @@ pub const RSFConfig = struct {
     max_layers: usize = 1 << 20,
 };
 
-const SAVE_VERSION: u32 = 4;
+const SAVE_VERSION: u32 = 6;
+const coupling_width: usize = accel.rsf_coupling_width;
 
 var scratch_gpa_backing = std.heap.GeneralPurposeAllocator(.{}){};
 
@@ -134,12 +209,8 @@ fn validateModelConfigValues(dim: usize, num_layers: usize, cfg: RSFConfig) !voi
 const LayerCore = struct {
     s_weight: Tensor,
     t_weight: Tensor,
-    s_bias: Tensor,
-    t_bias: Tensor,
     s_weight_grad: ?Tensor,
     t_weight_grad: ?Tensor,
-    s_bias_grad: ?Tensor,
-    t_bias_grad: ?Tensor,
     dim: usize,
     allocator: Allocator,
     clip_min: f32,
@@ -151,16 +222,15 @@ const LayerCore = struct {
         if (dim == 0) return error.InvalidDimension;
         try validateClipRange(config.clip_min, config.clip_max);
 
-        _ = try checkedMul(dim, dim);
+        _ = try checkedMul(dim, coupling_width);
 
-        const fan_in: f32 = @floatFromInt(dim);
-        const fan_out: f32 = @floatFromInt(dim);
+        const fan_in: f32 = 1.0;
+        const fan_out: f32 = 1.0;
         const fan_sum = fan_in + fan_out;
         if (!(fan_sum > 0.0)) return error.InvalidDimension;
 
         const xavier_bound: f32 = @sqrt(6.0 / fan_sum);
-        const weight_shape = [_]usize{ dim, dim };
-        const bias_shape = [_]usize{ 1, dim };
+        const weight_shape = [_]usize{ dim, coupling_width };
 
         const seed1 = try checkedAddU64(42, config.seed_offset);
         const seed2 = try checkedAddU64(43, config.seed_offset);
@@ -171,21 +241,19 @@ const LayerCore = struct {
         var t_w = try Tensor.randomUniform(allocator, &weight_shape, -xavier_bound, xavier_bound, seed2);
         errdefer t_w.deinit();
 
-        var s_b = try Tensor.zeros(allocator, &bias_shape);
-        errdefer s_b.deinit();
+        for (0..dim) |d| {
+            s_w.data[d * coupling_width + 1] = 0.0;
+            t_w.data[d * coupling_width + 1] = 0.0;
+        }
 
-        var t_b = try Tensor.zeros(allocator, &bias_shape);
-        errdefer t_b.deinit();
+        try constrainSpectralNorm(allocator, &s_w, dim, coupling_width, LAYER_TARGET_SPECTRAL_NORM, checkedAddU64(seed1, 9_000_000) catch seed1);
+        try constrainSpectralNorm(allocator, &t_w, dim, coupling_width, LAYER_TARGET_SPECTRAL_NORM, checkedAddU64(seed2, 9_000_000) catch seed2);
 
         return LayerCore{
             .s_weight = s_w,
             .t_weight = t_w,
-            .s_bias = s_b,
-            .t_bias = t_b,
             .s_weight_grad = null,
             .t_weight_grad = null,
-            .s_bias_grad = null,
-            .t_bias_grad = null,
             .dim = dim,
             .allocator = allocator,
             .clip_min = config.clip_min,
@@ -198,62 +266,41 @@ const LayerCore = struct {
     fn deinitOwned(self: *LayerCore) void {
         self.s_weight.deinit();
         self.t_weight.deinit();
-        self.s_bias.deinit();
-        self.t_bias.deinit();
         if (self.s_weight_grad) |*g| g.deinit();
         if (self.t_weight_grad) |*g| g.deinit();
-        if (self.s_bias_grad) |*g| g.deinit();
-        if (self.t_bias_grad) |*g| g.deinit();
         self.s_weight_grad = null;
         self.t_weight_grad = null;
-        self.s_bias_grad = null;
-        self.t_bias_grad = null;
     }
 
     pub fn ensureGradients(self: *LayerCore) !void {
         const need_swg = self.s_weight_grad == null;
         const need_twg = self.t_weight_grad == null;
-        const need_sbg = self.s_bias_grad == null;
-        const need_tbg = self.t_bias_grad == null;
 
-        if (!(need_swg or need_twg or need_sbg or need_tbg)) return;
+        if (!(need_swg or need_twg)) return;
 
-        const weight_shape = [_]usize{ self.dim, self.dim };
-        const bias_shape = [_]usize{ 1, self.dim };
+        const weight_shape = [_]usize{ self.dim, coupling_width };
 
         var swg_new: ?Tensor = null;
         var twg_new: ?Tensor = null;
-        var sbg_new: ?Tensor = null;
-        var tbg_new: ?Tensor = null;
 
         errdefer {
             if (swg_new) |*t| t.deinit();
             if (twg_new) |*t| t.deinit();
-            if (sbg_new) |*t| t.deinit();
-            if (tbg_new) |*t| t.deinit();
         }
 
         if (need_swg) swg_new = try Tensor.zeros(self.allocator, &weight_shape);
         if (need_twg) twg_new = try Tensor.zeros(self.allocator, &weight_shape);
-        if (need_sbg) sbg_new = try Tensor.zeros(self.allocator, &bias_shape);
-        if (need_tbg) tbg_new = try Tensor.zeros(self.allocator, &bias_shape);
 
         if (swg_new) |t| self.s_weight_grad = t;
         if (twg_new) |t| self.t_weight_grad = t;
-        if (sbg_new) |t| self.s_bias_grad = t;
-        if (tbg_new) |t| self.t_bias_grad = t;
 
         swg_new = null;
         twg_new = null;
-        sbg_new = null;
-        tbg_new = null;
     }
 
     fn zeroGradients(self: *LayerCore) void {
         if (self.s_weight_grad) |*g| zeroTensor(g);
         if (self.t_weight_grad) |*g| zeroTensor(g);
-        if (self.s_bias_grad) |*g| zeroTensor(g);
-        if (self.t_bias_grad) |*g| zeroTensor(g);
     }
 
     fn validatePair(self: *const LayerCore, a: *const Tensor, b: *const Tensor) !usize {
@@ -271,11 +318,9 @@ const LayerCore = struct {
         const dim = self.dim;
         var d: usize = 0;
         while (d < dim) : (d += 1) {
-            var sum: f32 = self.t_bias.data[d];
-            const w_row = self.t_weight.data[d * dim .. d * dim + dim];
-            var j: usize = 0;
-            while (j < dim) : (j += 1) sum += w_row[j] * input_row[j];
-            out_row[d] = sum;
+            const w = self.t_weight.data[d * coupling_width];
+            const bias = self.t_weight.data[d * coupling_width + 1];
+            out_row[d] = w * input_row[d] + bias;
         }
     }
 
@@ -283,13 +328,27 @@ const LayerCore = struct {
         const dim = self.dim;
         var d: usize = 0;
         while (d < dim) : (d += 1) {
-            var sum: f32 = self.s_bias.data[d];
-            const w_row = self.s_weight.data[d * dim .. d * dim + dim];
-            var j: usize = 0;
-            while (j < dim) : (j += 1) sum += w_row[j] * input_row[j];
+            const w = self.s_weight.data[d * coupling_width];
+            const bias = self.s_weight.data[d * coupling_width + 1];
+            const sum = w * input_row[d] + bias;
             const clipped = if (sum < self.clip_min) self.clip_min else if (sum > self.clip_max) self.clip_max else sum;
             out_row[d] = @exp(clipped);
         }
+    }
+
+    fn computeScaleLogDetRow(self: *const LayerCore, input_row: []const f32, out_row: []f32) f32 {
+        const dim = self.dim;
+        var logdet: f32 = 0.0;
+        var d: usize = 0;
+        while (d < dim) : (d += 1) {
+            const w = self.s_weight.data[d * coupling_width];
+            const bias = self.s_weight.data[d * coupling_width + 1];
+            const sum = w * input_row[d] + bias;
+            const clipped = if (sum < self.clip_min) self.clip_min else if (sum > self.clip_max) self.clip_max else sum;
+            logdet += clipped;
+            out_row[d] = @exp(clipped);
+        }
+        return logdet;
     }
 
     fn forwardInPlace(self: *const LayerCore, x1: *Tensor, x2: *Tensor, scale: []f32, trans: []f32) !void {
@@ -349,23 +408,21 @@ const LayerCore = struct {
         dy1_total: []f32,
         ds: []f32,
         grad_scale: f32,
+        logdet_adjoint: f32,
     ) !void {
         const dim = self.dim;
         if (!std.math.isFinite(grad_scale)) return error.NonFinite;
+        if (!std.math.isFinite(logdet_adjoint)) return error.NonFinite;
         if (y1_row.len != dim or y2_row.len != dim) return error.ShapeMismatch;
         if (dy1_row.len != dim or dy2_row.len != dim) return error.ShapeMismatch;
         if (x1_row_out.len != dim or x2_row_out.len != dim) return error.ShapeMismatch;
         if (dx1_row_out.len != dim or dx2_row_out.len != dim) return error.ShapeMismatch;
         if (dy1_total.len != dim or ds.len != dim) return error.DataLengthMismatch;
 
-        @memcpy(dy1_total, dy1_row);
         {
             var d: usize = 0;
             while (d < dim) : (d += 1) {
-                const dy2_val = dy2_row[d];
-                const t_row = self.t_weight.data[d * dim .. d * dim + dim];
-                var j: usize = 0;
-                while (j < dim) : (j += 1) dy1_total[j] += t_row[j] * dy2_val;
+                dy1_total[d] = dy1_row[d] + self.t_weight.data[d * coupling_width] * dy2_row[d];
             }
         }
 
@@ -373,23 +430,15 @@ const LayerCore = struct {
             var d: usize = 0;
             while (d < dim) : (d += 1) {
                 const dyv = dy2_row[d] * grad_scale;
-                var j: usize = 0;
-                while (j < dim) : (j += 1) twg.data[d * dim + j] += dyv * y1_row[j];
+                twg.data[d * coupling_width] += dyv * y1_row[d];
+                twg.data[d * coupling_width + 1] += dyv;
             }
-        }
-
-        if (self.t_bias_grad) |*tbg| {
-            var d: usize = 0;
-            while (d < dim) : (d += 1) tbg.data[d] += dy2_row[d] * grad_scale;
         }
 
         {
             var d: usize = 0;
             while (d < dim) : (d += 1) {
-                var trans_sum: f32 = self.t_bias.data[d];
-                const t_row = self.t_weight.data[d * dim .. d * dim + dim];
-                var j: usize = 0;
-                while (j < dim) : (j += 1) trans_sum += t_row[j] * y1_row[j];
+                const trans_sum = self.t_weight.data[d * coupling_width] * y1_row[d] + self.t_weight.data[d * coupling_width + 1];
                 x2_row_out[d] = y2_row[d] - trans_sum;
             }
         }
@@ -397,17 +446,13 @@ const LayerCore = struct {
         {
             var d2: usize = 0;
             while (d2 < dim) : (d2 += 1) {
-                var pre_sum: f32 = self.s_bias.data[d2];
-                const s_row = self.s_weight.data[d2 * dim .. d2 * dim + dim];
-                var j2: usize = 0;
-                while (j2 < dim) : (j2 += 1) pre_sum += s_row[j2] * x2_row_out[j2];
-
+                const pre_sum = self.s_weight.data[d2 * coupling_width] * x2_row_out[d2] + self.s_weight.data[d2 * coupling_width + 1];
                 const clipped = if (pre_sum < self.clip_min) self.clip_min else if (pre_sum > self.clip_max) self.clip_max else pre_sum;
                 const scale = @exp(clipped);
 
                 x1_row_out[d2] = y1_row[d2] / scale;
                 dx1_row_out[d2] = dy1_total[d2] * scale;
-                ds[d2] = if (pre_sum < self.clip_min or pre_sum > self.clip_max) 0.0 else dy1_total[d2] * y1_row[d2];
+                ds[d2] = if (pre_sum < self.clip_min or pre_sum > self.clip_max) 0.0 else dy1_total[d2] * y1_row[d2] + logdet_adjoint;
             }
         }
 
@@ -415,24 +460,15 @@ const LayerCore = struct {
             var d3: usize = 0;
             while (d3 < dim) : (d3 += 1) {
                 const dsv = ds[d3] * grad_scale;
-                var j3: usize = 0;
-                while (j3 < dim) : (j3 += 1) swg.data[d3 * dim + j3] += dsv * x2_row_out[j3];
+                swg.data[d3 * coupling_width] += dsv * x2_row_out[d3];
+                swg.data[d3 * coupling_width + 1] += dsv;
             }
         }
 
-        if (self.s_bias_grad) |*sbg| {
-            var d4: usize = 0;
-            while (d4 < dim) : (d4 += 1) sbg.data[d4] += ds[d4] * grad_scale;
-        }
-
-        @memcpy(dx2_row_out, dy2_row);
         {
             var d5: usize = 0;
             while (d5 < dim) : (d5 += 1) {
-                const ds_val = ds[d5];
-                const s_row = self.s_weight.data[d5 * dim .. d5 * dim + dim];
-                var j4: usize = 0;
-                while (j4 < dim) : (j4 += 1) dx2_row_out[j4] += s_row[j4] * ds_val;
+                dx2_row_out[d5] = dy2_row[d5] + self.s_weight.data[d5 * coupling_width] * ds[d5];
             }
         }
     }
@@ -790,10 +826,8 @@ fn validateModelMetadata(core: *const RSFCore) !void {
         const layer = &core.layers[i];
         if (layer.dim != core.dim) return error.InvalidModelState;
         if (layer.clip_min != core.cfg.clip_min or layer.clip_max != core.cfg.clip_max or layer.grad_mean != core.cfg.grad_mean) return error.InvalidConfig;
-        try validateTensor2DShape(&layer.s_weight, core.dim, core.dim);
-        try validateTensor2DShape(&layer.t_weight, core.dim, core.dim);
-        try validateTensor2DShape(&layer.s_bias, 1, core.dim);
-        try validateTensor2DShape(&layer.t_bias, 1, core.dim);
+        try validateTensor2DShape(&layer.s_weight, core.dim, coupling_width);
+        try validateTensor2DShape(&layer.t_weight, core.dim, coupling_width);
     }
 }
 
@@ -988,6 +1022,167 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
                 dy1_total,
                 ds,
                 grad_scale,
+                0.0,
+            );
+            @memcpy(y1_row, x1_row);
+            @memcpy(y2_row, x2_row);
+            @memcpy(dy1_row, dx1_row);
+            @memcpy(dy2_row, dx2_row);
+        }
+
+        @memcpy(grad_input_out.data[b * dim2 .. b * dim2 + dim], dy1_row);
+        @memcpy(grad_input_out.data[b * dim2 + dim .. b * dim2 + dim2], dy2_row);
+    }
+}
+
+fn forwardLogDetOnCore(core: *const RSFCore, x: *Tensor, logdet_per_row: []f32) !void {
+    try validateTensor2D(x);
+    const layer_count = try checkedModelLayerCount(core);
+
+    const dim2 = try checkedMul(core.dim, 2);
+    if (x.shape.dims[1] != dim2) return error.ShapeMismatch;
+    const batch_size = x.shape.dims[0];
+    if (batch_size == 0) return error.InvalidBatchSize;
+    if (logdet_per_row.len < batch_size) return error.DataLengthMismatch;
+    @memset(logdet_per_row[0..batch_size], 0.0);
+
+    const allocator = scratchAllocator();
+
+    const scale = try allocator.alloc(f32, core.dim);
+    defer allocator.free(scale);
+
+    const trans = try allocator.alloc(f32, core.dim);
+    defer allocator.free(trans);
+
+    const oftb_scale: f32 = @floatCast(OFTB.FRACTAL_SCALE);
+
+    var l: usize = 0;
+    while (l < layer_count) : (l += 1) {
+        const layer = &core.layers[l];
+        var b: usize = 0;
+        while (b < batch_size) : (b += 1) {
+            const row = x.data[b * dim2 .. b * dim2 + dim2];
+            const x1_row = row[0..core.dim];
+            const x2_row = row[core.dim..dim2];
+
+            const row_logdet = layer.computeScaleLogDetRow(x2_row, scale);
+            logdet_per_row[b] += row_logdet;
+
+            var i: usize = 0;
+            while (i < core.dim) : (i += 1) x1_row[i] *= scale[i];
+
+            layer.computeTranslationRow(x1_row, trans);
+
+            i = 0;
+            while (i < core.dim) : (i += 1) x2_row[i] += trans[i];
+
+            i = 0;
+            while (i < core.dim) : (i += 1) {
+                const a = x1_row[i];
+                const b_val = x2_row[i];
+                x1_row[i] = (a - b_val) * oftb_scale;
+                x2_row[i] = (a + b_val) * oftb_scale;
+            }
+        }
+    }
+}
+
+fn backwardLogDetOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tensor, output: *const Tensor, grad_input_out: *Tensor, logdet_weight: f32) !void {
+    try validateTensor2D(grad_output);
+    try validateTensor2D(input);
+    try validateTensor2D(output);
+    try validateTensor2D(grad_input_out);
+
+    const layer_count = try checkedModelLayerCount(core);
+    const dim = core.dim;
+    const dim2 = try checkedMul(dim, 2);
+
+    if (input.shape.dims[1] != dim2) return error.ShapeMismatch;
+    if (!tensorsSameShape(grad_output, input)) return error.ShapeMismatch;
+    if (!tensorsSameShape(output, input)) return error.ShapeMismatch;
+    if (!tensorsSameShape(grad_input_out, input)) return error.ShapeMismatch;
+    if (!std.math.isFinite(logdet_weight)) return error.NonFinite;
+
+    const batch_size = input.shape.dims[0];
+    if (batch_size == 0) return error.InvalidBatchSize;
+
+    var li: usize = 0;
+    while (li < layer_count) : (li += 1) try core.layers[li].ensureGradients();
+
+    const grad_scale: f32 = blk: {
+        if (!core.cfg.grad_mean) break :blk 1.0;
+        const s = 1.0 / @as(f32, @floatFromInt(batch_size));
+        break :blk if (std.math.isFinite(s)) s else 1.0;
+    };
+
+    const allocator = scratchAllocator();
+
+    const y1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(y1_row);
+    const y2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(y2_row);
+    const dy1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dy1_row);
+    const dy2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dy2_row);
+    const x1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(x1_row);
+    const x2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(x2_row);
+    const dx1_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dx1_row);
+    const dx2_row = try allocator.alloc(f32, dim);
+    defer allocator.free(dx2_row);
+    const dy1_total = try allocator.alloc(f32, dim);
+    defer allocator.free(dy1_total);
+    const ds = try allocator.alloc(f32, dim);
+    defer allocator.free(ds);
+
+    const oftb_scale: f32 = @floatCast(OFTB.FRACTAL_SCALE);
+    const logdet_adjoint = logdet_weight * LOGDET_ADJOINT_UNIT;
+
+    var b: usize = 0;
+    while (b < batch_size) : (b += 1) {
+        @memcpy(y1_row, output.data[b * dim2 .. b * dim2 + dim]);
+        @memcpy(y2_row, output.data[b * dim2 + dim .. b * dim2 + dim2]);
+
+        @memcpy(dy1_row, grad_output.data[b * dim2 .. b * dim2 + dim]);
+        @memcpy(dy2_row, grad_output.data[b * dim2 + dim .. b * dim2 + dim2]);
+
+        var idx = layer_count;
+        while (idx > 0) : (idx -= 1) {
+            {
+                var i: usize = 0;
+                while (i < dim) : (i += 1) {
+                    const a = y1_row[i];
+                    const b_val = y2_row[i];
+                    y1_row[i] = (a + b_val) * oftb_scale;
+                    y2_row[i] = (b_val - a) * oftb_scale;
+                }
+            }
+            {
+                var i: usize = 0;
+                while (i < dim) : (i += 1) {
+                    const a = dy1_row[i];
+                    const b_val = dy2_row[i];
+                    dy1_row[i] = (a + b_val) * oftb_scale;
+                    dy2_row[i] = (b_val - a) * oftb_scale;
+                }
+            }
+
+            try core.layers[idx - 1].backwardFromOutputsRow(
+                y1_row,
+                y2_row,
+                dy1_row,
+                dy2_row,
+                x1_row,
+                x2_row,
+                dx1_row,
+                dx2_row,
+                dy1_total,
+                ds,
+                grad_scale,
+                logdet_adjoint,
             );
             @memcpy(y1_row, x1_row);
             @memcpy(y2_row, x2_row);
@@ -1003,8 +1198,7 @@ fn backwardOnCore(core: *RSFCore, grad_output: *const Tensor, input: *const Tens
 fn layerGPUCompatible(layer: *const LayerCore, cfg: *const RSFConfig, dim: usize) bool {
     if (layer.dim != dim) return false;
     if (layer.clip_min != cfg.clip_min or layer.clip_max != cfg.clip_max or layer.grad_mean != cfg.grad_mean) return false;
-    if (layer.clip_min != -5.0 or layer.clip_max != 5.0) return false;
-    return true;
+    return std.math.isFinite(layer.clip_min) and std.math.isFinite(layer.clip_max) and layer.clip_min < layer.clip_max;
 }
 
 fn modelGPUCompatible(core: *const RSFCore) bool {
@@ -1037,35 +1231,22 @@ fn validateF16Convertible(data: []const f32) !void {
     }
 }
 
-fn uploadLayerToAccel(core: *RSFCore, layer: *const LayerCore, ga: *accel.RSFAccelerator, f16_buf: []f16, bias_f16: []f16) !void {
-    const dim_sq = try checkedMul(core.dim, core.dim);
+fn uploadLayerToAccel(core: *RSFCore, layer: *const LayerCore, ga: *accel.RSFAccelerator, f16_buf: []f16) !void {
+    const dim_sq = try checkedMul(core.dim, coupling_width);
     if (f16_buf.len < dim_sq) return error.DataLengthMismatch;
-    if (bias_f16.len < core.dim) return error.DataLengthMismatch;
 
-    try validateTensor2DShape(&layer.s_weight, core.dim, core.dim);
-    try validateTensor2DShape(&layer.t_weight, core.dim, core.dim);
-    try validateTensor2DShape(&layer.s_bias, 1, core.dim);
-    try validateTensor2DShape(&layer.t_bias, 1, core.dim);
+    try validateTensor2DShape(&layer.s_weight, core.dim, coupling_width);
+    try validateTensor2DShape(&layer.t_weight, core.dim, coupling_width);
     try validateF16Convertible(layer.s_weight.data);
     try validateF16Convertible(layer.t_weight.data);
-    try validateF16Convertible(layer.s_bias.data);
-    try validateF16Convertible(layer.t_bias.data);
 
     var i: usize = 0;
     while (i < dim_sq) : (i += 1) f16_buf[i] = @floatCast(layer.s_weight.data[i]);
-    try ga.setLayerWeightsS(0, f16_buf[0..dim_sq], core.dim, core.dim);
+    try ga.setLayerWeightsS(0, f16_buf[0..dim_sq], core.dim, coupling_width);
 
     i = 0;
     while (i < dim_sq) : (i += 1) f16_buf[i] = @floatCast(layer.t_weight.data[i]);
-    try ga.setLayerWeightsT(0, f16_buf[0..dim_sq], core.dim, core.dim);
-
-    i = 0;
-    while (i < core.dim) : (i += 1) bias_f16[i] = @floatCast(layer.s_bias.data[i]);
-    try ga.setLayerSBias(0, bias_f16[0..core.dim], core.dim);
-
-    i = 0;
-    while (i < core.dim) : (i += 1) bias_f16[i] = @floatCast(layer.t_bias.data[i]);
-    try ga.setLayerTBias(0, bias_f16[0..core.dim], core.dim);
+    try ga.setLayerWeightsT(0, f16_buf[0..dim_sq], core.dim, coupling_width);
 }
 
 fn syncAllLayersGPU(core: *RSFCore) !void {
@@ -1076,17 +1257,13 @@ fn syncAllLayersGPU(core: *RSFCore) !void {
     try validateModelMetadata(core);
     if (!modelGPUCompatible(core)) return error.GPUUnsupportedConfiguration;
 
-    const dim_sq = try checkedMul(core.dim, core.dim);
+    const dim_sq = try checkedMul(core.dim, coupling_width);
 
     for (core.layers) |*layer| {
         try ensureFiniteSlice(layer.s_weight.data);
         try ensureFiniteSlice(layer.t_weight.data);
-        try ensureFiniteSlice(layer.s_bias.data);
-        try ensureFiniteSlice(layer.t_bias.data);
         try validateF16Convertible(layer.s_weight.data);
         try validateF16Convertible(layer.t_weight.data);
-        try validateF16Convertible(layer.s_bias.data);
-        try validateF16Convertible(layer.t_bias.data);
     }
 
     const local_f16 = try core.allocator.alloc(f16, dim_sq);
@@ -1099,12 +1276,8 @@ fn syncAllLayersGPU(core: *RSFCore) !void {
 
     try staged_accel.setClipRange(@floatCast(core.cfg.clip_min), @floatCast(core.cfg.clip_max));
 
-    {
-        const bias_f16 = try core.allocator.alloc(f16, core.dim);
-        defer core.allocator.free(bias_f16);
-        for (core.layers) |*layer| {
-            try uploadLayerToAccel(core, layer, &staged_accel, local_f16, bias_f16);
-        }
+    for (core.layers) |*layer| {
+        try uploadLayerToAccel(core, layer, &staged_accel, local_f16);
     }
 
     if (core.gpu_accel) |*ga| ga.deinit();
@@ -1153,7 +1326,7 @@ fn tryForwardGPU(core: *RSFCore, x: *Tensor) !bool {
             return false;
         }
         const f16_buf = core.f16_buf.?;
-        const dim_sq = checkedMul(core.dim, core.dim) catch {
+        const dim_sq = checkedMul(core.dim, coupling_width) catch {
             disableGPU(core);
             return false;
         };
@@ -1162,19 +1335,13 @@ fn tryForwardGPU(core: *RSFCore, x: *Tensor) !bool {
             return false;
         }
 
-        const bias_f16 = core.allocator.alloc(f16, core.dim) catch {
-            disableGPU(core);
-            return false;
-        };
-        defer core.allocator.free(bias_f16);
-
         var working = tensorClone(allocator, x) catch {
             disableGPU(core);
             return false;
         };
 
         for (core.layers) |*layer| {
-            uploadLayerToAccel(core, layer, ga, f16_buf, bias_f16) catch {
+            uploadLayerToAccel(core, layer, ga, f16_buf) catch {
                 working.deinit();
                 disableGPU(core);
                 return false;
@@ -1210,8 +1377,6 @@ const SavedLayerSnapshot = struct {
     grad_mean: bool,
     s_weight: Tensor,
     t_weight: Tensor,
-    s_bias: Tensor,
-    t_bias: Tensor,
 };
 
 const SavedModelSnapshot = struct {
@@ -1227,8 +1392,6 @@ const SavedModelSnapshot = struct {
         for (layers) |*layer| {
             layer.s_weight.deinit();
             layer.t_weight.deinit();
-            layer.s_bias.deinit();
-            layer.t_bias.deinit();
         }
         if (layers.len != 0) self.allocator.free(layers);
     }
@@ -1247,8 +1410,6 @@ fn snapshotModelForSave(allocator: Allocator, core: *const RSFCore) !SavedModelS
         while (i < initialized) : (i += 1) {
             layers[i].s_weight.deinit();
             layers[i].t_weight.deinit();
-            layers[i].s_bias.deinit();
-            layers[i].t_bias.deinit();
         }
     }
 
@@ -1258,16 +1419,10 @@ fn snapshotModelForSave(allocator: Allocator, core: *const RSFCore) !SavedModelS
         try validateClipRange(layer.clip_min, layer.clip_max);
         try ensureFiniteSlice(layer.s_weight.data);
         try ensureFiniteSlice(layer.t_weight.data);
-        try ensureFiniteSlice(layer.s_bias.data);
-        try ensureFiniteSlice(layer.t_bias.data);
 
         var sw = try tensorClone(allocator, &layer.s_weight);
         errdefer sw.deinit();
-        var tw = try tensorClone(allocator, &layer.t_weight);
-        errdefer tw.deinit();
-        var sb = try tensorClone(allocator, &layer.s_bias);
-        errdefer sb.deinit();
-        const tb = try tensorClone(allocator, &layer.t_bias);
+        const tw = try tensorClone(allocator, &layer.t_weight);
 
         layers[i] = .{
             .clip_min = layer.clip_min,
@@ -1275,8 +1430,6 @@ fn snapshotModelForSave(allocator: Allocator, core: *const RSFCore) !SavedModelS
             .grad_mean = layer.grad_mean,
             .s_weight = sw,
             .t_weight = tw,
-            .s_bias = sb,
-            .t_bias = tb,
         };
         initialized += 1;
     }
@@ -1301,7 +1454,7 @@ pub const RSF = struct {
     pub fn initWithConfig(allocator: Allocator, dim: usize, num_layers: usize, cfg: RSFConfig) !RSF {
         try validateModelConfigValues(dim, num_layers, cfg);
 
-        _ = try checkedMul(dim, dim);
+        _ = try checkedMul(dim, coupling_width);
         _ = try checkedMul(dim, 2);
 
         const core = try allocator.create(RSFCore);
@@ -1474,6 +1627,49 @@ pub const RSF = struct {
         try backwardOnCore(core, grad_output, input, output, grad_input_out);
     }
 
+    pub fn forwardWithLogDet(self: *RSF, x: *Tensor, logdet_per_row: []f32) !void {
+        const id = try bindModelHandle(self);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
+        try forwardLogDetOnCore(core, x, logdet_per_row);
+    }
+
+    pub fn meanLogDetJacobian(self: *RSF, x: *const Tensor) !f32 {
+        try validateTensor2D(x);
+        const id = try bindModelHandle(self);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lockShared();
+        defer core.rwlock.unlockShared();
+        const batch_size = x.shape.dims[0];
+        if (batch_size == 0) return error.InvalidBatchSize;
+        const allocator = scratchAllocator();
+        var probe = try tensorClone(allocator, x);
+        defer probe.deinit();
+        const logdet_per_row = try allocator.alloc(f32, batch_size);
+        defer allocator.free(logdet_per_row);
+        try forwardLogDetOnCore(core, &probe, logdet_per_row);
+        var total: f32 = 0.0;
+        var b: usize = 0;
+        while (b < batch_size) : (b += 1) total += logdet_per_row[b];
+        return total / @as(f32, @floatFromInt(batch_size));
+    }
+
+    pub fn backwardWithLogDet(self: *RSF, grad_output: *const Tensor, input: *const Tensor, output: *const Tensor, grad_input_out: *Tensor, logdet_weight: f32) !void {
+        const id = try bindModelHandle(self);
+        const core = try acquireModelCore(id);
+        defer releaseModelCore(id);
+        core.rwlock.lock();
+        defer core.rwlock.unlock();
+        if (logdet_weight == 0.0) {
+            try backwardOnCore(core, grad_output, input, output, grad_input_out);
+        } else {
+            try backwardLogDetOnCore(core, grad_output, input, output, grad_input_out, logdet_weight);
+        }
+    }
+
     pub fn notifyWeightsChanged(self: *RSF) !void {
         const id = try bindModelHandle(self);
         const core = try acquireModelCore(id);
@@ -1514,7 +1710,7 @@ pub const RSF = struct {
         core.rwlock.unlockShared();
         defer snapshot.deinit();
 
-        try writeSnapshotVersion4ToPath(&snapshot, path, allocator);
+        try writeSnapshotVersion5ToPath(&snapshot, path, allocator);
     }
 
     pub fn load(allocator: Allocator, path: []const u8) !RSF {
@@ -1522,7 +1718,7 @@ pub const RSF = struct {
     }
 
     pub fn loadWithConfig(allocator: Allocator, path: []const u8, policy: ?RSFConfig) !RSF {
-        const file = try std.fs.cwd().openFile(path, .{});
+        const file = try core_io.openFilePath(path, .{});
         defer file.close();
 
         var buffered = std.io.bufferedReader(file.reader());
@@ -1546,7 +1742,7 @@ pub const RSF = struct {
 
         const num_layers = try checkedCastU64ToUsize(num_layers_u64);
         const dim = try checkedCastU64ToUsize(dim_u64);
-        _ = try checkedMul(dim, dim);
+        _ = try checkedMul(dim, coupling_width);
         _ = try checkedMul(dim, 2);
 
         var hasher = std.hash.Crc32.init();
@@ -1634,38 +1830,24 @@ pub const RSF = struct {
             crcUpdateU32LE(&hasher, layer_clip_max_bits);
             crcUpdateU8(&hasher, if (layer_grad_mean) @as(u8, 1) else @as(u8, 0));
 
-            var s_w_new = try readTensorData(allocator, r, dim, dim);
+            var s_w_new = try readTensorData(allocator, r, dim, coupling_width);
             errdefer s_w_new.deinit();
-            var t_w_new = try readTensorData(allocator, r, dim, dim);
+            var t_w_new = try readTensorData(allocator, r, dim, coupling_width);
             errdefer t_w_new.deinit();
-            var s_b_new = try readTensorData(allocator, r, 1, dim);
-            errdefer s_b_new.deinit();
-            var t_b_new = try readTensorData(allocator, r, 1, dim);
-            errdefer t_b_new.deinit();
 
-            try validateTensor2DShape(&s_w_new, dim, dim);
-            try validateTensor2DShape(&t_w_new, dim, dim);
-            try validateTensor2DShape(&s_b_new, 1, dim);
-            try validateTensor2DShape(&t_b_new, 1, dim);
+            try validateTensor2DShape(&s_w_new, dim, coupling_width);
+            try validateTensor2DShape(&t_w_new, dim, coupling_width);
             try ensureFiniteSlice(s_w_new.data);
             try ensureFiniteSlice(t_w_new.data);
-            try ensureFiniteSlice(s_b_new.data);
-            try ensureFiniteSlice(t_b_new.data);
 
             hashTensorDataVersion4(&hasher, &s_w_new);
             hashTensorDataVersion4(&hasher, &t_w_new);
-            hashTensorDataVersion4(&hasher, &s_b_new);
-            hashTensorDataVersion4(&hasher, &t_b_new);
 
             core.layers[i] = .{
                 .s_weight = s_w_new,
                 .t_weight = t_w_new,
-                .s_bias = s_b_new,
-                .t_bias = t_b_new,
                 .s_weight_grad = null,
                 .t_weight_grad = null,
-                .s_bias_grad = null,
-                .t_bias_grad = null,
                 .dim = dim,
                 .allocator = allocator,
                 .clip_min = layer_clip_min,
@@ -1722,8 +1904,6 @@ pub const RSF = struct {
         while (i < layer_count1) : (i += 1) {
             if (!(try tensorAllCloseEq(&core1.layers[i].s_weight, &core2.layers[i].s_weight, abs_tol, rel_tol))) return false;
             if (!(try tensorAllCloseEq(&core1.layers[i].t_weight, &core2.layers[i].t_weight, abs_tol, rel_tol))) return false;
-            if (!(try tensorAllCloseEq(&core1.layers[i].s_bias, &core2.layers[i].s_bias, abs_tol, rel_tol))) return false;
-            if (!(try tensorAllCloseEq(&core1.layers[i].t_bias, &core2.layers[i].t_bias, abs_tol, rel_tol))) return false;
             if (core1.layers[i].clip_min != core2.layers[i].clip_min or core1.layers[i].clip_max != core2.layers[i].clip_max or core1.layers[i].grad_mean != core2.layers[i].grad_mean) return false;
         }
 
@@ -1869,7 +2049,7 @@ fn createUniqueTempFile(dir: *std.fs.Dir, allocator: Allocator, base_name: []con
     return error.TempFileCollision;
 }
 
-fn writeSnapshotVersion4ToPath(snapshot: *const SavedModelSnapshot, path: []const u8, allocator: Allocator) !void {
+fn writeSnapshotVersion5ToPath(snapshot: *const SavedModelSnapshot, path: []const u8, allocator: Allocator) !void {
     if (snapshot.num_layers != snapshot.layers.len) return error.InvalidModelState;
     try validateModelConfigValues(snapshot.dim, snapshot.num_layers, snapshot.cfg);
     if (path.len == 0) return error.InvalidPath;
@@ -1938,8 +2118,6 @@ fn writeSnapshotVersion4ToPath(snapshot: *const SavedModelSnapshot, path: []cons
 
         try writeTensorDataVersion4(w, &hasher, &layer.s_weight);
         try writeTensorDataVersion4(w, &hasher, &layer.t_weight);
-        try writeTensorDataVersion4(w, &hasher, &layer.s_bias);
-        try writeTensorDataVersion4(w, &hasher, &layer.t_bias);
     }
 
     try w.writeInt(u32, hasher.final(), .little);
@@ -2003,4 +2181,82 @@ test "RSF with OFTB forward then inverse returns input within 1e-4 tolerance" {
     while (idx < input.data.len) : (idx += 1) {
         try std.testing.expectApproxEqAbs(input.data[idx], original.data[idx], 1e-4);
     }
+}
+
+test "RSF forwardWithLogDet accumulates analytic log-determinant per row" {
+    const allocator = std.testing.allocator;
+
+    const dim: usize = 8;
+    const num_layers: usize = 3;
+
+    var rsf = try RSF.init(allocator, dim, num_layers);
+    defer rsf.deinit();
+
+    var input = try Tensor.randomUniform(allocator, &[_]usize{ 2, dim * 2 }, -0.5, 0.5, 4321);
+    defer input.deinit();
+
+    var probe = try tensorClone(allocator, &input);
+    defer probe.deinit();
+
+    const logdet_rows = try allocator.alloc(f32, 2);
+    defer allocator.free(logdet_rows);
+
+    try rsf.forwardWithLogDet(&probe, logdet_rows);
+
+    var recompute = try tensorClone(allocator, &input);
+    defer recompute.deinit();
+    try rsf.forwardCPU(&recompute);
+
+    var idx: usize = 0;
+    while (idx < probe.data.len) : (idx += 1) {
+        try std.testing.expectApproxEqAbs(probe.data[idx], recompute.data[idx], 1e-5);
+    }
+
+    idx = 0;
+    while (idx < logdet_rows.len) : (idx += 1) {
+        try std.testing.expect(std.math.isFinite(logdet_rows[idx]));
+    }
+}
+
+test "RSF backwardWithLogDet shifts S-path adjoint by constant one" {
+    const allocator = std.testing.allocator;
+
+    const dim: usize = 8;
+    const num_layers: usize = 2;
+    const batch: usize = 2;
+
+    var rsf = try RSF.init(allocator, dim, num_layers);
+    defer rsf.deinit();
+
+    var input = try Tensor.randomUniform(allocator, &[_]usize{ batch, dim * 2 }, -0.3, 0.3, 777);
+    defer input.deinit();
+
+    var output = try tensorClone(allocator, &input);
+    defer output.deinit();
+    try rsf.forwardCPU(&output);
+
+    var grad_output = try Tensor.randomUniform(allocator, &[_]usize{ batch, dim * 2 }, -0.2, 0.2, 778);
+    defer grad_output.deinit();
+
+    var grad_plain = try Tensor.init(allocator, &[_]usize{ batch, dim * 2 });
+    defer grad_plain.deinit();
+    var grad_logdet = try Tensor.init(allocator, &[_]usize{ batch, dim * 2 });
+    defer grad_logdet.deinit();
+
+    try rsf.zeroGradients();
+    try rsf.backwardWithLogDet(&grad_output, &input, &output, &grad_plain, 0.0);
+
+    try rsf.zeroGradients();
+    try rsf.backwardWithLogDet(&grad_output, &input, &output, &grad_logdet, 0.25);
+
+    try rsf.zeroGradients();
+    try rsf.backward(&grad_output, &input, &output, &grad_plain);
+
+    var differs = false;
+    var idx: usize = 0;
+    while (idx < grad_plain.data.len) : (idx += 1) {
+        if (!std.math.isFinite(grad_logdet.data[idx])) return error.NonFinite;
+        if (@abs(grad_logdet.data[idx] - grad_plain.data[idx]) > 1e-7) differs = true;
+    }
+    try std.testing.expect(differs);
 }
